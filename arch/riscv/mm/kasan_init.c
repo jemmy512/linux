@@ -6,6 +6,7 @@
 #include <linux/kasan.h>
 #include <linux/kernel.h>
 #include <linux/memblock.h>
+#include <linux/pagewalk.h>
 #include <linux/pgtable.h>
 #include <asm/tlbflush.h>
 #include <asm/fixmap.h>
@@ -47,226 +48,114 @@ static void __init kasan_populate_pte(pmd_t *pmd, unsigned long vaddr, unsigned 
 	} while (ptep++, vaddr += PAGE_SIZE, vaddr != end);
 }
 
-static void __init kasan_populate_pmd(pud_t *pud, unsigned long vaddr, unsigned long end)
+static int __init riscv_kasan_pop_pgd_step(pgd_t *pgdp, unsigned long vaddr,
+					   unsigned long next, void *data)
 {
 	phys_addr_t phys_addr;
-	pmd_t *pmdp, *p;
-	unsigned long next;
 
-	if (pud_none(pudp_get(pud))) {
-		p = memblock_alloc_or_panic(PTRS_PER_PMD * sizeof(pmd_t), PAGE_SIZE);
-		set_pud(pud, pfn_pud(PFN_DOWN(__pa(p)), PAGE_TABLE));
+	if (pgd_none(pgdp_get(pgdp)) && IS_ALIGNED(vaddr, PGDIR_SIZE) &&
+	    (next - vaddr) >= PGDIR_SIZE) {
+		phys_addr = memblock_phys_alloc(PGDIR_SIZE, PGDIR_SIZE);
+		if (phys_addr) {
+			set_pgd(pgdp, pfn_pgd(PFN_DOWN(phys_addr), PAGE_KERNEL));
+			memset(__va(phys_addr), KASAN_SHADOW_INIT, PGDIR_SIZE);
+			return PTW_CONTINUE;
+		}
 	}
 
-	pmdp = pmd_offset(pud, vaddr);
-
-	do {
-		next = pmd_addr_end(vaddr, end);
-
-		if (pmd_none(pmdp_get(pmdp)) && IS_ALIGNED(vaddr, PMD_SIZE) &&
-		    (next - vaddr) >= PMD_SIZE) {
-			phys_addr = memblock_phys_alloc(PMD_SIZE, PMD_SIZE);
-			if (phys_addr) {
-				set_pmd(pmdp, pfn_pmd(PFN_DOWN(phys_addr), PAGE_KERNEL));
-				memset(__va(phys_addr), KASAN_SHADOW_INIT, PMD_SIZE);
-				continue;
-			}
-		}
-
-		kasan_populate_pte(pmdp, vaddr, next);
-	} while (pmdp++, vaddr = next, vaddr != end);
+	if (pgd_none(pgdp_get(pgdp))) {
+		p4d_t *p = memblock_alloc_or_panic(PTRS_PER_P4D * sizeof(p4d_t),
+						   PAGE_SIZE);
+		set_pgd(pgdp, pfn_pgd(PFN_DOWN(__pa(p)), PAGE_TABLE));
+	}
+	return PTW_DESCEND;
 }
 
-static void __init kasan_populate_pud(p4d_t *p4d,
-				      unsigned long vaddr, unsigned long end)
+static int __init riscv_kasan_pop_p4d_step(p4d_t *p4dp, unsigned long vaddr,
+					   unsigned long next, void *data)
 {
 	phys_addr_t phys_addr;
-	pud_t *pudp, *p;
-	unsigned long next;
 
-	if (p4d_none(p4dp_get(p4d))) {
-		p = memblock_alloc_or_panic(PTRS_PER_PUD * sizeof(pud_t), PAGE_SIZE);
-		set_p4d(p4d, pfn_p4d(PFN_DOWN(__pa(p)), PAGE_TABLE));
+	if (p4d_none(p4dp_get(p4dp)) && IS_ALIGNED(vaddr, P4D_SIZE) &&
+	    (next - vaddr) >= P4D_SIZE) {
+		phys_addr = memblock_phys_alloc(P4D_SIZE, P4D_SIZE);
+		if (phys_addr) {
+			set_p4d(p4dp, pfn_p4d(PFN_DOWN(phys_addr), PAGE_KERNEL));
+			memset(__va(phys_addr), KASAN_SHADOW_INIT, P4D_SIZE);
+			return PTW_CONTINUE;
+		}
 	}
 
-	pudp = pud_offset(p4d, vaddr);
-
-	do {
-		next = pud_addr_end(vaddr, end);
-
-		if (pud_none(pudp_get(pudp)) && IS_ALIGNED(vaddr, PUD_SIZE) &&
-		    (next - vaddr) >= PUD_SIZE) {
-			phys_addr = memblock_phys_alloc(PUD_SIZE, PUD_SIZE);
-			if (phys_addr) {
-				set_pud(pudp, pfn_pud(PFN_DOWN(phys_addr), PAGE_KERNEL));
-				memset(__va(phys_addr), KASAN_SHADOW_INIT, PUD_SIZE);
-				continue;
-			}
-		}
-
-		kasan_populate_pmd(pudp, vaddr, next);
-	} while (pudp++, vaddr = next, vaddr != end);
+	if (p4d_none(p4dp_get(p4dp))) {
+		pud_t *p = memblock_alloc_or_panic(PTRS_PER_PUD * sizeof(pud_t),
+						   PAGE_SIZE);
+		set_p4d(p4dp, pfn_p4d(PFN_DOWN(__pa(p)), PAGE_TABLE));
+	}
+	return PTW_DESCEND;
 }
 
-static void __init kasan_populate_p4d(pgd_t *pgd,
-				      unsigned long vaddr, unsigned long end)
+static int __init riscv_kasan_pop_pud_step(pud_t *pudp, unsigned long vaddr,
+					   unsigned long next, void *data)
 {
 	phys_addr_t phys_addr;
-	p4d_t *p4dp, *p;
-	unsigned long next;
 
-	if (pgd_none(pgdp_get(pgd))) {
-		p = memblock_alloc_or_panic(PTRS_PER_P4D * sizeof(p4d_t), PAGE_SIZE);
-		set_pgd(pgd, pfn_pgd(PFN_DOWN(__pa(p)), PAGE_TABLE));
+	if (pud_none(pudp_get(pudp)) && IS_ALIGNED(vaddr, PUD_SIZE) &&
+	    (next - vaddr) >= PUD_SIZE) {
+		phys_addr = memblock_phys_alloc(PUD_SIZE, PUD_SIZE);
+		if (phys_addr) {
+			set_pud(pudp, pfn_pud(PFN_DOWN(phys_addr), PAGE_KERNEL));
+			memset(__va(phys_addr), KASAN_SHADOW_INIT, PUD_SIZE);
+			return PTW_CONTINUE;
+		}
 	}
 
-	p4dp = p4d_offset(pgd, vaddr);
-
-	do {
-		next = p4d_addr_end(vaddr, end);
-
-		if (p4d_none(p4dp_get(p4dp)) && IS_ALIGNED(vaddr, P4D_SIZE) &&
-		    (next - vaddr) >= P4D_SIZE) {
-			phys_addr = memblock_phys_alloc(P4D_SIZE, P4D_SIZE);
-			if (phys_addr) {
-				set_p4d(p4dp, pfn_p4d(PFN_DOWN(phys_addr), PAGE_KERNEL));
-				memset(__va(phys_addr), KASAN_SHADOW_INIT, P4D_SIZE);
-				continue;
-			}
-		}
-
-		kasan_populate_pud(p4dp, vaddr, next);
-	} while (p4dp++, vaddr = next, vaddr != end);
+	if (pud_none(pudp_get(pudp))) {
+		pmd_t *p = memblock_alloc_or_panic(PTRS_PER_PMD * sizeof(pmd_t),
+						   PAGE_SIZE);
+		set_pud(pudp, pfn_pud(PFN_DOWN(__pa(p)), PAGE_TABLE));
+	}
+	return PTW_DESCEND;
 }
+
+static int __init riscv_kasan_pop_pmd_step(pmd_t *pmdp, unsigned long vaddr,
+					   unsigned long next, void *data)
+{
+	phys_addr_t phys_addr;
+
+	if (pmd_none(pmdp_get(pmdp)) && IS_ALIGNED(vaddr, PMD_SIZE) &&
+	    (next - vaddr) >= PMD_SIZE) {
+		phys_addr = memblock_phys_alloc(PMD_SIZE, PMD_SIZE);
+		if (phys_addr) {
+			set_pmd(pmdp, pfn_pmd(PFN_DOWN(phys_addr), PAGE_KERNEL));
+			memset(__va(phys_addr), KASAN_SHADOW_INIT, PMD_SIZE);
+			return PTW_CONTINUE;
+		}
+	}
+
+	kasan_populate_pte(pmdp, vaddr, next);
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops riscv_kasan_pop_ptw_ops __initconst = {
+	.pgd_step	= riscv_kasan_pop_pgd_step,
+	.p4d_step	= riscv_kasan_pop_p4d_step,
+	.pud_step	= riscv_kasan_pop_pud_step,
+	.pmd_step	= riscv_kasan_pop_pmd_step,
+};
 
 static void __init kasan_populate_pgd(pgd_t *pgdp,
 				      unsigned long vaddr, unsigned long end)
 {
-	phys_addr_t phys_addr;
-	unsigned long next;
-
-	do {
-		next = pgd_addr_end(vaddr, end);
-
-		if (pgd_none(pgdp_get(pgdp)) && IS_ALIGNED(vaddr, PGDIR_SIZE) &&
-		    (next - vaddr) >= PGDIR_SIZE) {
-			phys_addr = memblock_phys_alloc(PGDIR_SIZE, PGDIR_SIZE);
-			if (phys_addr) {
-				set_pgd(pgdp, pfn_pgd(PFN_DOWN(phys_addr), PAGE_KERNEL));
-				memset(__va(phys_addr), KASAN_SHADOW_INIT, PGDIR_SIZE);
-				continue;
-			}
-		}
-
-		kasan_populate_p4d(pgdp, vaddr, next);
-	} while (pgdp++, vaddr = next, vaddr != end);
+	if (vaddr >= end)
+		return;
+	ptw_range(pgdp, vaddr, end, &riscv_kasan_pop_ptw_ops, NULL);
 }
 
-static void __init kasan_early_clear_pud(p4d_t *p4dp,
-					 unsigned long vaddr, unsigned long end)
+static int __init riscv_kasan_early_p4d_enter(pgd_t *pgdp, unsigned long vaddr,
+					      unsigned long end, p4d_t **p4dpp,
+					      void *data)
 {
-	pud_t *pudp, *base_pud;
-	unsigned long next;
-
-	if (!pgtable_l4_enabled()) {
-		pudp = (pud_t *)p4dp;
-	} else {
-		base_pud = pt_ops.get_pud_virt(pfn_to_phys(_p4d_pfn(p4dp_get(p4dp))));
-		pudp = base_pud + pud_index(vaddr);
-	}
-
-	do {
-		next = pud_addr_end(vaddr, end);
-
-		if (IS_ALIGNED(vaddr, PUD_SIZE) && (next - vaddr) >= PUD_SIZE) {
-			pud_clear(pudp);
-			continue;
-		}
-
-		BUG();
-	} while (pudp++, vaddr = next, vaddr != end);
-}
-
-static void __init kasan_early_clear_p4d(pgd_t *pgdp,
-					 unsigned long vaddr, unsigned long end)
-{
-	p4d_t *p4dp, *base_p4d;
-	unsigned long next;
-
-	if (!pgtable_l5_enabled()) {
-		p4dp = (p4d_t *)pgdp;
-	} else {
-		base_p4d = pt_ops.get_p4d_virt(pfn_to_phys(_pgd_pfn(pgdp_get(pgdp))));
-		p4dp = base_p4d + p4d_index(vaddr);
-	}
-
-	do {
-		next = p4d_addr_end(vaddr, end);
-
-		if (pgtable_l4_enabled() && IS_ALIGNED(vaddr, P4D_SIZE) &&
-		    (next - vaddr) >= P4D_SIZE) {
-			p4d_clear(p4dp);
-			continue;
-		}
-
-		kasan_early_clear_pud(p4dp, vaddr, next);
-	} while (p4dp++, vaddr = next, vaddr != end);
-}
-
-static void __init kasan_early_clear_pgd(pgd_t *pgdp,
-					 unsigned long vaddr, unsigned long end)
-{
-	unsigned long next;
-
-	do {
-		next = pgd_addr_end(vaddr, end);
-
-		if (pgtable_l5_enabled() && IS_ALIGNED(vaddr, PGDIR_SIZE) &&
-		    (next - vaddr) >= PGDIR_SIZE) {
-			pgd_clear(pgdp);
-			continue;
-		}
-
-		kasan_early_clear_p4d(pgdp, vaddr, next);
-	} while (pgdp++, vaddr = next, vaddr != end);
-}
-
-static void __init kasan_early_populate_pud(p4d_t *p4dp,
-					    unsigned long vaddr,
-					    unsigned long end)
-{
-	pud_t *pudp, *base_pud;
-	phys_addr_t phys_addr;
-	unsigned long next;
-
-	if (!pgtable_l4_enabled()) {
-		pudp = (pud_t *)p4dp;
-	} else {
-		base_pud = pt_ops.get_pud_virt(pfn_to_phys(_p4d_pfn(p4dp_get(p4dp))));
-		pudp = base_pud + pud_index(vaddr);
-	}
-
-	do {
-		next = pud_addr_end(vaddr, end);
-
-		if (pud_none(pudp_get(pudp)) && IS_ALIGNED(vaddr, PUD_SIZE) &&
-		    (next - vaddr) >= PUD_SIZE) {
-			phys_addr = __pa((uintptr_t)kasan_early_shadow_pmd);
-			set_pud(pudp, pfn_pud(PFN_DOWN(phys_addr), PAGE_TABLE));
-			continue;
-		}
-
-		BUG();
-	} while (pudp++, vaddr = next, vaddr != end);
-}
-
-static void __init kasan_early_populate_p4d(pgd_t *pgdp,
-					    unsigned long vaddr,
-					    unsigned long end)
-{
-	p4d_t *p4dp, *base_p4d;
-	phys_addr_t phys_addr;
-	unsigned long next;
+	p4d_t *base_p4d;
 
 	/*
 	 * We can't use pgd_page_vaddr here as it would return a linear
@@ -274,49 +163,133 @@ static void __init kasan_early_populate_p4d(pgd_t *pgdp,
 	 * early_pg_dir, we need the physical address and when populating
 	 * swapper_pg_dir, we need the kernel virtual address so use
 	 * pt_ops facility.
-	 * Note that this test is then completely equivalent to
-	 * p4dp = p4d_offset(pgdp, vaddr)
 	 */
 	if (!pgtable_l5_enabled()) {
-		p4dp = (p4d_t *)pgdp;
+		*p4dpp = (p4d_t *)pgdp;
 	} else {
 		base_p4d = pt_ops.get_p4d_virt(pfn_to_phys(_pgd_pfn(pgdp_get(pgdp))));
-		p4dp = base_p4d + p4d_index(vaddr);
+		*p4dpp = base_p4d + p4d_index(vaddr);
 	}
-
-	do {
-		next = p4d_addr_end(vaddr, end);
-
-		if (p4d_none(p4dp_get(p4dp)) && IS_ALIGNED(vaddr, P4D_SIZE) &&
-		    (next - vaddr) >= P4D_SIZE) {
-			phys_addr = __pa((uintptr_t)kasan_early_shadow_pud);
-			set_p4d(p4dp, pfn_p4d(PFN_DOWN(phys_addr), PAGE_TABLE));
-			continue;
-		}
-
-		kasan_early_populate_pud(p4dp, vaddr, next);
-	} while (p4dp++, vaddr = next, vaddr != end);
+	return PTW_DESCEND;
 }
+
+static int __init riscv_kasan_early_pud_enter(p4d_t *p4dp, unsigned long vaddr,
+					      unsigned long end, pud_t **pudpp,
+					      void *data)
+{
+	pud_t *base_pud;
+
+	if (!pgtable_l4_enabled()) {
+		*pudpp = (pud_t *)p4dp;
+	} else {
+		base_pud = pt_ops.get_pud_virt(pfn_to_phys(_p4d_pfn(p4dp_get(p4dp))));
+		*pudpp = base_pud + pud_index(vaddr);
+	}
+	return PTW_DESCEND;
+}
+
+static int __init riscv_kasan_clear_pgd_step(pgd_t *pgdp, unsigned long vaddr,
+					     unsigned long next, void *data)
+{
+	if (pgtable_l5_enabled() && IS_ALIGNED(vaddr, PGDIR_SIZE) &&
+	    (next - vaddr) >= PGDIR_SIZE) {
+		pgd_clear(pgdp);
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int __init riscv_kasan_clear_p4d_step(p4d_t *p4dp, unsigned long vaddr,
+					     unsigned long next, void *data)
+{
+	if (pgtable_l4_enabled() && IS_ALIGNED(vaddr, P4D_SIZE) &&
+	    (next - vaddr) >= P4D_SIZE) {
+		p4d_clear(p4dp);
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int __init riscv_kasan_clear_pud_step(pud_t *pudp, unsigned long vaddr,
+					     unsigned long next, void *data)
+{
+	if (IS_ALIGNED(vaddr, PUD_SIZE) && (next - vaddr) >= PUD_SIZE) {
+		pud_clear(pudp);
+		return PTW_CONTINUE;
+	}
+	BUG();
+}
+
+static const struct ptw_ops riscv_kasan_clear_ptw_ops __initconst = {
+	.pgd_step	= riscv_kasan_clear_pgd_step,
+	.p4d_enter	= riscv_kasan_early_p4d_enter,
+	.p4d_step	= riscv_kasan_clear_p4d_step,
+	.pud_enter	= riscv_kasan_early_pud_enter,
+	.pud_step	= riscv_kasan_clear_pud_step,
+};
+
+static void __init kasan_early_clear_pgd(pgd_t *pgdp,
+					 unsigned long vaddr, unsigned long end)
+{
+	if (vaddr >= end)
+		return;
+	ptw_range(pgdp, vaddr, end, &riscv_kasan_clear_ptw_ops, NULL);
+}
+
+static int __init riscv_kasan_epop_pgd_step(pgd_t *pgdp, unsigned long vaddr,
+					    unsigned long next, void *data)
+{
+	if (pgd_none(pgdp_get(pgdp)) && IS_ALIGNED(vaddr, PGDIR_SIZE) &&
+	    (next - vaddr) >= PGDIR_SIZE) {
+		phys_addr_t pa = __pa((uintptr_t)kasan_early_shadow_p4d);
+
+		set_pgd(pgdp, pfn_pgd(PFN_DOWN(pa), PAGE_TABLE));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int __init riscv_kasan_epop_p4d_step(p4d_t *p4dp, unsigned long vaddr,
+					    unsigned long next, void *data)
+{
+	if (p4d_none(p4dp_get(p4dp)) && IS_ALIGNED(vaddr, P4D_SIZE) &&
+	    (next - vaddr) >= P4D_SIZE) {
+		phys_addr_t pa = __pa((uintptr_t)kasan_early_shadow_pud);
+
+		set_p4d(p4dp, pfn_p4d(PFN_DOWN(pa), PAGE_TABLE));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int __init riscv_kasan_epop_pud_step(pud_t *pudp, unsigned long vaddr,
+					    unsigned long next, void *data)
+{
+	if (pud_none(pudp_get(pudp)) && IS_ALIGNED(vaddr, PUD_SIZE) &&
+	    (next - vaddr) >= PUD_SIZE) {
+		phys_addr_t pa = __pa((uintptr_t)kasan_early_shadow_pmd);
+
+		set_pud(pudp, pfn_pud(PFN_DOWN(pa), PAGE_TABLE));
+		return PTW_CONTINUE;
+	}
+	BUG();
+}
+
+static const struct ptw_ops riscv_kasan_epop_ptw_ops __initconst = {
+	.pgd_step	= riscv_kasan_epop_pgd_step,
+	.p4d_enter	= riscv_kasan_early_p4d_enter,
+	.p4d_step	= riscv_kasan_epop_p4d_step,
+	.pud_enter	= riscv_kasan_early_pud_enter,
+	.pud_step	= riscv_kasan_epop_pud_step,
+};
 
 static void __init kasan_early_populate_pgd(pgd_t *pgdp,
 					    unsigned long vaddr,
 					    unsigned long end)
 {
-	phys_addr_t phys_addr;
-	unsigned long next;
-
-	do {
-		next = pgd_addr_end(vaddr, end);
-
-		if (pgd_none(pgdp_get(pgdp)) && IS_ALIGNED(vaddr, PGDIR_SIZE) &&
-		    (next - vaddr) >= PGDIR_SIZE) {
-			phys_addr = __pa((uintptr_t)kasan_early_shadow_p4d);
-			set_pgd(pgdp, pfn_pgd(PFN_DOWN(phys_addr), PAGE_TABLE));
-			continue;
-		}
-
-		kasan_early_populate_p4d(pgdp, vaddr, next);
-	} while (pgdp++, vaddr = next, vaddr != end);
+	if (vaddr >= end)
+		return;
+	ptw_range(pgdp, vaddr, end, &riscv_kasan_epop_ptw_ops, NULL);
 }
 
 asmlinkage void __init kasan_early_init(void)
@@ -374,71 +347,57 @@ static void __init kasan_populate(void *start, void *end)
 	kasan_populate_pgd(pgd_offset_k(vaddr), vaddr, vend);
 }
 
-static void __init kasan_shallow_populate_pud(p4d_t *p4d,
-					      unsigned long vaddr, unsigned long end)
+static int __init riscv_kasan_shallow_pgd_step(pgd_t *pgd_k, unsigned long vaddr,
+					       unsigned long next, void *data)
 {
-	unsigned long next;
-	void *p;
-	pud_t *pud_k = pud_offset(p4d, vaddr);
+	if (pgd_none(pgdp_get(pgd_k))) {
+		void *p = memblock_alloc_or_panic(PAGE_SIZE, PAGE_SIZE);
 
-	do {
-		next = pud_addr_end(vaddr, end);
-
-		if (pud_none(pudp_get(pud_k))) {
-			p = memblock_alloc_or_panic(PAGE_SIZE, PAGE_SIZE);
-			set_pud(pud_k, pfn_pud(PFN_DOWN(__pa(p)), PAGE_TABLE));
-			continue;
-		}
-
-		BUG();
-	} while (pud_k++, vaddr = next, vaddr != end);
+		set_pgd(pgd_k, pfn_pgd(PFN_DOWN(__pa(p)), PAGE_TABLE));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
 }
 
-static void __init kasan_shallow_populate_p4d(pgd_t *pgd,
-					      unsigned long vaddr, unsigned long end)
+static int __init riscv_kasan_shallow_p4d_step(p4d_t *p4d_k, unsigned long vaddr,
+					       unsigned long next, void *data)
 {
-	unsigned long next;
-	void *p;
-	p4d_t *p4d_k = p4d_offset(pgd, vaddr);
+	if (p4d_none(p4dp_get(p4d_k))) {
+		void *p = memblock_alloc_or_panic(PAGE_SIZE, PAGE_SIZE);
 
-	do {
-		next = p4d_addr_end(vaddr, end);
-
-		if (p4d_none(p4dp_get(p4d_k))) {
-			p = memblock_alloc_or_panic(PAGE_SIZE, PAGE_SIZE);
-			set_p4d(p4d_k, pfn_p4d(PFN_DOWN(__pa(p)), PAGE_TABLE));
-			continue;
-		}
-
-		kasan_shallow_populate_pud(p4d_k, vaddr, end);
-	} while (p4d_k++, vaddr = next, vaddr != end);
+		set_p4d(p4d_k, pfn_p4d(PFN_DOWN(__pa(p)), PAGE_TABLE));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
 }
 
-static void __init kasan_shallow_populate_pgd(unsigned long vaddr, unsigned long end)
+static int __init riscv_kasan_shallow_pud_step(pud_t *pud_k, unsigned long vaddr,
+					       unsigned long next, void *data)
 {
-	unsigned long next;
-	void *p;
-	pgd_t *pgd_k = pgd_offset_k(vaddr);
+	if (pud_none(pudp_get(pud_k))) {
+		void *p = memblock_alloc_or_panic(PAGE_SIZE, PAGE_SIZE);
 
-	do {
-		next = pgd_addr_end(vaddr, end);
-
-		if (pgd_none(pgdp_get(pgd_k))) {
-			p = memblock_alloc_or_panic(PAGE_SIZE, PAGE_SIZE);
-			set_pgd(pgd_k, pfn_pgd(PFN_DOWN(__pa(p)), PAGE_TABLE));
-			continue;
-		}
-
-		kasan_shallow_populate_p4d(pgd_k, vaddr, next);
-	} while (pgd_k++, vaddr = next, vaddr != end);
+		set_pud(pud_k, pfn_pud(PFN_DOWN(__pa(p)), PAGE_TABLE));
+		return PTW_CONTINUE;
+	}
+	BUG();
 }
+
+static const struct ptw_ops riscv_kasan_shallow_ptw_ops __initconst = {
+	.pgd_step	= riscv_kasan_shallow_pgd_step,
+	.p4d_step	= riscv_kasan_shallow_p4d_step,
+	.pud_step	= riscv_kasan_shallow_pud_step,
+};
 
 static void __init kasan_shallow_populate(void *start, void *end)
 {
 	unsigned long vaddr = (unsigned long)start & PAGE_MASK;
 	unsigned long vend = PAGE_ALIGN((unsigned long)end);
 
-	kasan_shallow_populate_pgd(vaddr, vend);
+	if (vaddr >= vend)
+		return;
+	ptw_range(pgd_offset_k(vaddr), vaddr, vend,
+		  &riscv_kasan_shallow_ptw_ops, NULL);
 }
 
 #ifdef CONFIG_KASAN_VMALLOC

@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
+#include <linux/pagewalk.h>
 #include <linux/vmalloc.h>
 
 #include <asm/e820/types.h>
@@ -69,88 +70,83 @@ static void __init kasan_populate_pmd(pmd_t *pmd, unsigned long addr,
 	} while (pte++, addr += PAGE_SIZE, addr != end);
 }
 
-static void __init kasan_populate_pud(pud_t *pud, unsigned long addr,
-				      unsigned long end, int nid)
+static int __init x86_kasan_pop_pgd_step(pgd_t *pgd, unsigned long addr,
+					 unsigned long next, void *data)
 {
-	pmd_t *pmd;
-	unsigned long next;
+	int nid = *(int *)data;
 
-	if (pud_none(*pud)) {
-		void *p;
+	if (pgd_none(*pgd)) {
+		void *p = early_alloc(PAGE_SIZE, nid, true);
 
-		if (boot_cpu_has(X86_FEATURE_GBPAGES) &&
-		    ((end - addr) == PUD_SIZE) &&
-		    IS_ALIGNED(addr, PUD_SIZE)) {
-			p = early_alloc(PUD_SIZE, nid, false);
-			if (p && pud_set_huge(pud, __pa(p), PAGE_KERNEL))
-				return;
-			memblock_free(p, PUD_SIZE);
-		}
-
-		p = early_alloc(PAGE_SIZE, nid, true);
-		pud_populate(&init_mm, pud, p);
+		pgd_populate(&init_mm, pgd, p);
 	}
-
-	pmd = pmd_offset(pud, addr);
-	do {
-		next = pmd_addr_end(addr, end);
-		if (!pmd_leaf(*pmd))
-			kasan_populate_pmd(pmd, addr, next, nid);
-	} while (pmd++, addr = next, addr != end);
+	return PTW_DESCEND;
 }
 
-static void __init kasan_populate_p4d(p4d_t *p4d, unsigned long addr,
-				      unsigned long end, int nid)
+static int __init x86_kasan_pop_p4d_step(p4d_t *p4d, unsigned long addr,
+					 unsigned long next, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
+	int nid = *(int *)data;
 
 	if (p4d_none(*p4d)) {
 		void *p = early_alloc(PAGE_SIZE, nid, true);
 
 		p4d_populate(&init_mm, p4d, p);
 	}
-
-	pud = pud_offset(p4d, addr);
-	do {
-		next = pud_addr_end(addr, end);
-		if (!pud_leaf(*pud))
-			kasan_populate_pud(pud, addr, next, nid);
-	} while (pud++, addr = next, addr != end);
+	return PTW_DESCEND;
 }
 
-static void __init kasan_populate_pgd(pgd_t *pgd, unsigned long addr,
-				      unsigned long end, int nid)
+static int __init x86_kasan_pop_pud_step(pud_t *pud, unsigned long addr,
+					 unsigned long next, void *data)
 {
-	void *p;
-	p4d_t *p4d;
-	unsigned long next;
+	int nid = *(int *)data;
 
-	if (pgd_none(*pgd)) {
+	if (pud_leaf(*pud))
+		return PTW_CONTINUE;
+
+	if (pud_none(*pud)) {
+		void *p;
+
+		if (boot_cpu_has(X86_FEATURE_GBPAGES) &&
+		    ((next - addr) == PUD_SIZE) &&
+		    IS_ALIGNED(addr, PUD_SIZE)) {
+			p = early_alloc(PUD_SIZE, nid, false);
+			if (p && pud_set_huge(pud, __pa(p), PAGE_KERNEL))
+				return PTW_CONTINUE;
+			memblock_free(p, PUD_SIZE);
+		}
+
 		p = early_alloc(PAGE_SIZE, nid, true);
-		pgd_populate(&init_mm, pgd, p);
+		pud_populate(&init_mm, pud, p);
 	}
-
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		kasan_populate_p4d(p4d, addr, next, nid);
-	} while (p4d++, addr = next, addr != end);
+	return PTW_DESCEND;
 }
+
+static int __init x86_kasan_pop_pmd_step(pmd_t *pmd, unsigned long addr,
+					 unsigned long next, void *data)
+{
+	int nid = *(int *)data;
+
+	if (!pmd_leaf(*pmd))
+		kasan_populate_pmd(pmd, addr, next, nid);
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops x86_kasan_pop_ptw_ops __initconst = {
+	.pgd_step	= x86_kasan_pop_pgd_step,
+	.p4d_step	= x86_kasan_pop_p4d_step,
+	.pud_step	= x86_kasan_pop_pud_step,
+	.pmd_step	= x86_kasan_pop_pmd_step,
+};
 
 static void __init kasan_populate_shadow(unsigned long addr, unsigned long end,
 					 int nid)
 {
-	pgd_t *pgd;
-	unsigned long next;
-
 	addr = addr & PAGE_MASK;
 	end = round_up(end, PAGE_SIZE);
-	pgd = pgd_offset_k(addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		kasan_populate_pgd(pgd, addr, next, nid);
-	} while (pgd++, addr = next, addr != end);
+	if (addr >= end)
+		return;
+	ptw_range(pgd_offset_k(addr), addr, end, &x86_kasan_pop_ptw_ops, &nid);
 }
 
 static void __init map_range(struct range *range)
@@ -200,88 +196,100 @@ static inline p4d_t *early_p4d_offset(pgd_t *pgd, unsigned long addr)
 	return (p4d_t *)p4d + p4d_index(addr);
 }
 
-static void __init kasan_early_p4d_populate(pgd_t *pgd,
-		unsigned long addr,
-		unsigned long end)
+static int __init x86_kasan_early_pgd_step(pgd_t *pgd, unsigned long addr,
+					   unsigned long next, void *data)
 {
-	pgd_t pgd_entry;
-	p4d_t *p4d, p4d_entry;
-	unsigned long next;
-
 	if (pgd_none(*pgd)) {
-		pgd_entry = __pgd(_KERNPG_TABLE |
-					__pa_nodebug(kasan_early_shadow_p4d));
-		set_pgd(pgd, pgd_entry);
+		set_pgd(pgd, __pgd(_KERNPG_TABLE |
+				   __pa_nodebug(kasan_early_shadow_p4d)));
 	}
-
-	p4d = early_p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-
-		if (!p4d_none(*p4d))
-			continue;
-
-		p4d_entry = __p4d(_KERNPG_TABLE |
-					__pa_nodebug(kasan_early_shadow_pud));
-		set_p4d(p4d, p4d_entry);
-	} while (p4d++, addr = next, addr != end && p4d_none(*p4d));
+	return PTW_DESCEND;
 }
+
+static int __init x86_kasan_early_p4d_enter(pgd_t *pgd, unsigned long addr,
+					    unsigned long end, p4d_t **p4dp,
+					    void *data)
+{
+	bool *first = data;
+
+	*p4dp = early_p4d_offset(pgd, addr);
+	*first = true;
+	return PTW_DESCEND;
+}
+
+static int __init x86_kasan_early_p4d_step(p4d_t *p4d, unsigned long addr,
+					   unsigned long next, void *data)
+{
+	bool *first = data;
+
+	if (!*first && !p4d_none(*p4d))
+		return PTW_NEXT_TABLE;
+	*first = false;
+	if (!p4d_none(*p4d))
+		return PTW_CONTINUE;
+
+	set_p4d(p4d, __p4d(_KERNPG_TABLE |
+			   __pa_nodebug(kasan_early_shadow_pud)));
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops x86_kasan_early_ptw_ops __initconst = {
+	.pgd_step	= x86_kasan_early_pgd_step,
+	.p4d_enter	= x86_kasan_early_p4d_enter,
+	.p4d_step	= x86_kasan_early_p4d_step,
+};
 
 static void __init kasan_map_early_shadow(pgd_t *pgd)
 {
 	/* See comment in kasan_init() */
 	unsigned long addr = KASAN_SHADOW_START & PGDIR_MASK;
 	unsigned long end = KASAN_SHADOW_END;
-	unsigned long next;
+	bool first = false;
 
-	pgd += pgd_index(addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		kasan_early_p4d_populate(pgd, addr, next);
-	} while (pgd++, addr = next, addr != end);
+	ptw_range(pgd + pgd_index(addr), addr, end,
+		  &x86_kasan_early_ptw_ops, &first);
 }
 
-static void __init kasan_shallow_populate_p4ds(pgd_t *pgd,
-					       unsigned long addr,
-					       unsigned long end)
+static int __init x86_kasan_shallow_pgd_step(pgd_t *pgd, unsigned long addr,
+					     unsigned long next, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
-	void *p;
+	if (pgd_none(*pgd)) {
+		void *p = early_alloc(PAGE_SIZE, NUMA_NO_NODE, true);
 
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-
-		if (p4d_none(*p4d)) {
-			p = early_alloc(PAGE_SIZE, NUMA_NO_NODE, true);
-			p4d_populate(&init_mm, p4d, p);
-		}
-	} while (p4d++, addr = next, addr != end);
+		pgd_populate(&init_mm, pgd, p);
+	}
+	return PTW_DESCEND;
 }
+
+static int __init x86_kasan_shallow_p4d_step(p4d_t *p4d, unsigned long addr,
+					     unsigned long next, void *data)
+{
+	if (p4d_none(*p4d)) {
+		void *p = early_alloc(PAGE_SIZE, NUMA_NO_NODE, true);
+
+		p4d_populate(&init_mm, p4d, p);
+	}
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops x86_kasan_shallow_ptw_ops __initconst = {
+	.pgd_step	= x86_kasan_shallow_pgd_step,
+	.p4d_step	= x86_kasan_shallow_p4d_step,
+};
 
 static void __init kasan_shallow_populate_pgds(void *start, void *end)
 {
-	unsigned long addr, next;
-	pgd_t *pgd;
-	void *p;
+	unsigned long addr = (unsigned long)start;
+	unsigned long vend = (unsigned long)end;
 
-	addr = (unsigned long)start;
-	pgd = pgd_offset_k(addr);
-	do {
-		next = pgd_addr_end(addr, (unsigned long)end);
-
-		if (pgd_none(*pgd)) {
-			p = early_alloc(PAGE_SIZE, NUMA_NO_NODE, true);
-			pgd_populate(&init_mm, pgd, p);
-		}
-
-		/*
-		 * we need to populate p4ds to be synced when running in
-		 * four level mode - see sync_global_pgds_l4()
-		 */
-		kasan_shallow_populate_p4ds(pgd, addr, next);
-	} while (pgd++, addr = next, addr != (unsigned long)end);
+	if (addr >= vend)
+		return;
+	/*
+	 * we need to populate p4ds to be synced when running in
+	 * four level mode - see sync_global_pgds_l4()
+	 */
+	ptw_range(pgd_offset_k(addr), addr, vend,
+		  &x86_kasan_shallow_ptw_ops, NULL);
 }
 
 void __init kasan_early_init(void)

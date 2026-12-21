@@ -41,6 +41,7 @@
 #include <linux/completion.h>
 #include <linux/suspend.h>
 #include <linux/zswap.h>
+#include <linux/pagewalk.h>
 #include <linux/plist.h>
 
 #include <asm/tlbflush.h>
@@ -2749,86 +2750,71 @@ static int unuse_pte_range(struct vm_area_struct *vma, pmd_t *pmd,
 	return 0;
 }
 
-static inline int unuse_pmd_range(struct vm_area_struct *vma, pud_t *pud,
-				unsigned long addr, unsigned long end,
-				unsigned int type)
-{
-	pmd_t *pmd;
-	unsigned long next;
-	int ret;
+struct unuse_ptw_ctx {
+	struct vm_area_struct *vma;
+	unsigned int type;
+};
 
-	pmd = pmd_offset(pud, addr);
-	do {
-		cond_resched();
-		if (signal_pending(current))
-			return -ERESTARTSYS;
-		next = pmd_addr_end(addr, end);
-		ret = unuse_pte_range(vma, pmd, addr, next, type);
-		if (ret)
-			return ret;
-	} while (pmd++, addr = next, addr != end);
-	return 0;
+static int unuse_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	if (pgd_none_or_clear_bad(pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
 
-static inline int unuse_pud_range(struct vm_area_struct *vma, p4d_t *p4d,
-				unsigned long addr, unsigned long end,
-				unsigned int type)
+static int unuse_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			      unsigned long next, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
-	int ret;
-
-	pud = pud_offset(p4d, addr);
-	do {
-		next = pud_addr_end(addr, end);
-		if (pud_none_or_clear_bad(pud))
-			continue;
-		ret = unuse_pmd_range(vma, pud, addr, next, type);
-		if (ret)
-			return ret;
-	} while (pud++, addr = next, addr != end);
-	return 0;
+	if (p4d_none_or_clear_bad(p4d))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
 
-static inline int unuse_p4d_range(struct vm_area_struct *vma, pgd_t *pgd,
-				unsigned long addr, unsigned long end,
-				unsigned int type)
+static int unuse_ptw_pud_step(pud_t *pud, unsigned long addr,
+			      unsigned long next, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
-	int ret;
-
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none_or_clear_bad(p4d))
-			continue;
-		ret = unuse_pud_range(vma, p4d, addr, next, type);
-		if (ret)
-			return ret;
-	} while (p4d++, addr = next, addr != end);
-	return 0;
+	if (pud_none_or_clear_bad(pud))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
+
+static int unuse_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	cond_resched();
+	if (signal_pending(current))
+		return -ERESTARTSYS;
+	return PTW_DESCEND;
+}
+
+static int unuse_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+			       unsigned long next, void *data)
+{
+	struct unuse_ptw_ctx *ctx = data;
+
+	return unuse_pte_range(ctx->vma, pmd, *addr, next, ctx->type);
+}
+
+static const struct ptw_ops unuse_ptw_ops = {
+	.pgd_step	= unuse_ptw_pgd_step,
+	.p4d_step	= unuse_ptw_p4d_step,
+	.pud_step	= unuse_ptw_pud_step,
+	.pmd_step	= unuse_ptw_pmd_step,
+	.pte_range	= unuse_ptw_pte_range,
+};
 
 static int unuse_vma(struct vm_area_struct *vma, unsigned int type)
 {
-	pgd_t *pgd;
-	unsigned long addr, end, next;
-	int ret;
+	unsigned long addr = vma->vm_start;
+	unsigned long end = vma->vm_end;
+	struct unuse_ptw_ctx ctx = {
+		.vma	= vma,
+		.type	= type,
+	};
 
-	addr = vma->vm_start;
-	end = vma->vm_end;
-
-	pgd = pgd_offset(vma->vm_mm, addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none_or_clear_bad(pgd))
-			continue;
-		ret = unuse_p4d_range(vma, pgd, addr, next, type);
-		if (ret)
-			return ret;
-	} while (pgd++, addr = next, addr != end);
-	return 0;
+	return ptw_range(pgd_offset(vma->vm_mm, addr), addr, end,
+			 &unuse_ptw_ops, &ctx);
 }
 
 static int unuse_mm(struct mm_struct *mm, unsigned int type)

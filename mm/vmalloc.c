@@ -43,6 +43,7 @@
 #include <asm/tlbflush.h>
 #include <asm/shmparam.h>
 #include <linux/page_owner.h>
+#include <linux/pagewalk.h>
 #include <linux/cleanup.h>
 
 #define CREATE_TRACE_POINTS
@@ -177,33 +178,6 @@ static int vmap_try_huge_pmd(pmd_t *pmd, unsigned long addr, unsigned long end,
 	}
 }
 
-static int vmap_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
-			phys_addr_t phys_addr, pgprot_t prot,
-			unsigned int max_page_shift, pgtbl_mod_mask *mask)
-{
-	pmd_t *pmd;
-	unsigned long next;
-	int err = 0;
-
-	pmd = pmd_alloc_track(&init_mm, pud, addr, mask);
-	if (!pmd)
-		return -ENOMEM;
-	do {
-		next = pmd_addr_end(addr, end);
-
-		if (vmap_try_huge_pmd(pmd, addr, next, phys_addr, prot,
-					max_page_shift)) {
-			*mask |= PGTBL_PMD_MODIFIED;
-			continue;
-		}
-
-		err = vmap_pte_range(pmd, addr, next, phys_addr, prot, max_page_shift, mask);
-		if (err)
-			break;
-	} while (pmd++, phys_addr += (next - addr), addr = next, addr != end);
-	return err;
-}
-
 static int vmap_try_huge_pud(pud_t *pud, unsigned long addr, unsigned long end,
 			phys_addr_t phys_addr, pgprot_t prot,
 			unsigned int max_page_shift)
@@ -232,33 +206,6 @@ static int vmap_try_huge_pud(pud_t *pud, unsigned long addr, unsigned long end,
 			return 0;
 		return pud_set_huge(pud, phys_addr, prot);
 	}
-}
-
-static int vmap_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
-			phys_addr_t phys_addr, pgprot_t prot,
-			unsigned int max_page_shift, pgtbl_mod_mask *mask)
-{
-	pud_t *pud;
-	unsigned long next;
-	int err = 0;
-
-	pud = pud_alloc_track(&init_mm, p4d, addr, mask);
-	if (!pud)
-		return -ENOMEM;
-	do {
-		next = pud_addr_end(addr, end);
-
-		if (vmap_try_huge_pud(pud, addr, next, phys_addr, prot,
-					max_page_shift)) {
-			*mask |= PGTBL_PUD_MODIFIED;
-			continue;
-		}
-
-		err = vmap_pmd_range(pud, addr, next, phys_addr, prot, max_page_shift, mask);
-		if (err)
-			break;
-	} while (pud++, phys_addr += (next - addr), addr = next, addr != end);
-	return err;
 }
 
 static int vmap_try_huge_p4d(p4d_t *p4d, unsigned long addr, unsigned long end,
@@ -291,42 +238,116 @@ static int vmap_try_huge_p4d(p4d_t *p4d, unsigned long addr, unsigned long end,
 	}
 }
 
-static int vmap_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
-			phys_addr_t phys_addr, pgprot_t prot,
-			unsigned int max_page_shift, pgtbl_mod_mask *mask)
+struct vmap_ptw_ctx {
+	unsigned long	start;
+	phys_addr_t	phys_addr;
+	pgprot_t	prot;
+	unsigned int	max_page_shift;
+	pgtbl_mod_mask	mask;
+};
+
+static inline phys_addr_t vmap_ptw_phys(const struct vmap_ptw_ctx *ctx,
+					unsigned long addr)
 {
-	p4d_t *p4d;
-	unsigned long next;
-	int err = 0;
-
-	p4d = p4d_alloc_track(&init_mm, pgd, addr, mask);
-	if (!p4d)
-		return -ENOMEM;
-	do {
-		next = p4d_addr_end(addr, end);
-
-		if (vmap_try_huge_p4d(p4d, addr, next, phys_addr, prot,
-					max_page_shift)) {
-			*mask |= PGTBL_P4D_MODIFIED;
-			continue;
-		}
-
-		err = vmap_pud_range(p4d, addr, next, phys_addr, prot, max_page_shift, mask);
-		if (err)
-			break;
-	} while (p4d++, phys_addr += (next - addr), addr = next, addr != end);
-	return err;
+	return ctx->phys_addr + (addr - ctx->start);
 }
+
+static int vmap_ptw_p4d_enter(pgd_t *pgd, unsigned long addr,
+			      unsigned long end, p4d_t **p4dp, void *data)
+{
+	struct vmap_ptw_ctx *ctx = data;
+
+	*p4dp = p4d_alloc_track(&init_mm, pgd, addr, &ctx->mask);
+	return *p4dp ? PTW_DESCEND : -ENOMEM;
+}
+
+static int vmap_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	struct vmap_ptw_ctx *ctx = data;
+
+	if (vmap_try_huge_p4d(p4d, addr, next, vmap_ptw_phys(ctx, addr),
+			      ctx->prot, ctx->max_page_shift)) {
+		ctx->mask |= PGTBL_P4D_MODIFIED;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int vmap_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+			      unsigned long end, pud_t **pudp, void *data)
+{
+	struct vmap_ptw_ctx *ctx = data;
+
+	*pudp = pud_alloc_track(&init_mm, p4d, addr, &ctx->mask);
+	return *pudp ? PTW_DESCEND : -ENOMEM;
+}
+
+static int vmap_ptw_pud_step(pud_t *pud, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	struct vmap_ptw_ctx *ctx = data;
+
+	if (vmap_try_huge_pud(pud, addr, next, vmap_ptw_phys(ctx, addr),
+			      ctx->prot, ctx->max_page_shift)) {
+		ctx->mask |= PGTBL_PUD_MODIFIED;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int vmap_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+			      unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct vmap_ptw_ctx *ctx = data;
+
+	*pmdp = pmd_alloc_track(&init_mm, pud, addr, &ctx->mask);
+	return *pmdp ? PTW_DESCEND : -ENOMEM;
+}
+
+static int vmap_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	struct vmap_ptw_ctx *ctx = data;
+
+	if (vmap_try_huge_pmd(pmd, addr, next, vmap_ptw_phys(ctx, addr),
+			      ctx->prot, ctx->max_page_shift)) {
+		ctx->mask |= PGTBL_PMD_MODIFIED;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int vmap_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+			      unsigned long next, void *data)
+{
+	struct vmap_ptw_ctx *ctx = data;
+
+	return vmap_pte_range(pmd, *addr, next, vmap_ptw_phys(ctx, *addr),
+			      ctx->prot, ctx->max_page_shift, &ctx->mask);
+}
+
+static const struct ptw_ops vmap_ptw_ops = {
+	.p4d_enter	= vmap_ptw_p4d_enter,
+	.p4d_step	= vmap_ptw_p4d_step,
+	.pud_enter	= vmap_ptw_pud_enter,
+	.pud_step	= vmap_ptw_pud_step,
+	.pmd_enter	= vmap_ptw_pmd_enter,
+	.pmd_step	= vmap_ptw_pmd_step,
+	.pte_range	= vmap_ptw_pte_range,
+};
 
 static int vmap_range_noflush(unsigned long addr, unsigned long end,
 			phys_addr_t phys_addr, pgprot_t prot,
 			unsigned int max_page_shift)
 {
-	pgd_t *pgd;
-	unsigned long start;
-	unsigned long next;
+	struct vmap_ptw_ctx ctx = {
+		.start		= addr,
+		.phys_addr	= phys_addr,
+		.prot		= prot,
+		.max_page_shift	= max_page_shift,
+	};
 	int err;
-	pgtbl_mod_mask mask = 0;
 
 	/*
 	 * Might allocate pagetables (for most archs a more precise annotation
@@ -336,18 +357,10 @@ static int vmap_range_noflush(unsigned long addr, unsigned long end,
 	might_sleep();
 	BUG_ON(addr >= end);
 
-	start = addr;
-	pgd = pgd_offset_k(addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		err = vmap_p4d_range(pgd, addr, next, phys_addr, prot,
-					max_page_shift, &mask);
-		if (err)
-			break;
-	} while (pgd++, phys_addr += (next - addr), addr = next, addr != end);
+	err = ptw_range(pgd_offset_k(addr), addr, end, &vmap_ptw_ops, &ctx);
 
-	if (mask & ARCH_PAGE_TABLE_SYNC_MASK)
-		arch_sync_kernel_mappings(start, end);
+	if (ctx.mask & ARCH_PAGE_TABLE_SYNC_MASK)
+		arch_sync_kernel_mappings(addr, end);
 
 	return err;
 }
@@ -417,77 +430,75 @@ static void vunmap_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
 	*mask |= PGTBL_PTE_MODIFIED;
 }
 
-static void vunmap_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
-			     pgtbl_mod_mask *mask)
+static int vunmap_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	pmd_t *pmd;
-	unsigned long next;
+	pgtbl_mod_mask *mask = data;
+
+	if (pgd_bad(*pgd))
+		*mask |= PGTBL_PGD_MODIFIED;
+	if (pgd_none_or_clear_bad(pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static int vunmap_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	pgtbl_mod_mask *mask = data;
+
+	p4d_clear_huge(p4d);
+	if (p4d_bad(*p4d))
+		*mask |= PGTBL_P4D_MODIFIED;
+	if (p4d_none_or_clear_bad(p4d))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static int vunmap_ptw_pud_step(pud_t *pud, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	pgtbl_mod_mask *mask = data;
 	int cleared;
 
-	pmd = pmd_offset(pud, addr);
-	do {
-		next = pmd_addr_end(addr, end);
-
-		cleared = pmd_clear_huge(pmd);
-		if (cleared || pmd_bad(*pmd))
-			*mask |= PGTBL_PMD_MODIFIED;
-
-		if (cleared) {
-			WARN_ON(next - addr < PMD_SIZE);
-			continue;
-		}
-		if (pmd_none_or_clear_bad(pmd))
-			continue;
-		vunmap_pte_range(pmd, addr, next, mask);
-
-		cond_resched();
-	} while (pmd++, addr = next, addr != end);
+	cleared = pud_clear_huge(pud);
+	if (cleared || pud_bad(*pud))
+		*mask |= PGTBL_PUD_MODIFIED;
+	if (cleared) {
+		WARN_ON(next - addr < PUD_SIZE);
+		return PTW_CONTINUE;
+	}
+	if (pud_none_or_clear_bad(pud))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
 
-static void vunmap_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
-			     pgtbl_mod_mask *mask)
+static int vunmap_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
+	pgtbl_mod_mask *mask = data;
 	int cleared;
 
-	pud = pud_offset(p4d, addr);
-	do {
-		next = pud_addr_end(addr, end);
-
-		cleared = pud_clear_huge(pud);
-		if (cleared || pud_bad(*pud))
-			*mask |= PGTBL_PUD_MODIFIED;
-
-		if (cleared) {
-			WARN_ON(next - addr < PUD_SIZE);
-			continue;
-		}
-		if (pud_none_or_clear_bad(pud))
-			continue;
-		vunmap_pmd_range(pud, addr, next, mask);
-	} while (pud++, addr = next, addr != end);
+	cleared = pmd_clear_huge(pmd);
+	if (cleared || pmd_bad(*pmd))
+		*mask |= PGTBL_PMD_MODIFIED;
+	if (cleared) {
+		WARN_ON(next - addr < PMD_SIZE);
+		return PTW_CONTINUE;
+	}
+	if (pmd_none_or_clear_bad(pmd))
+		return PTW_CONTINUE;
+	vunmap_pte_range(pmd, addr, next, mask);
+	cond_resched();
+	return PTW_DESCEND;
 }
 
-static void vunmap_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
-			     pgtbl_mod_mask *mask)
-{
-	p4d_t *p4d;
-	unsigned long next;
-
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-
-		p4d_clear_huge(p4d);
-		if (p4d_bad(*p4d))
-			*mask |= PGTBL_P4D_MODIFIED;
-
-		if (p4d_none_or_clear_bad(p4d))
-			continue;
-		vunmap_pud_range(p4d, addr, next, mask);
-	} while (p4d++, addr = next, addr != end);
-}
+static const struct ptw_ops vunmap_ptw_ops = {
+	.pgd_step	= vunmap_ptw_pgd_step,
+	.p4d_step	= vunmap_ptw_p4d_step,
+	.pud_step	= vunmap_ptw_pud_step,
+	.pmd_step	= vunmap_ptw_pmd_step,
+};
 
 /*
  * vunmap_range_noflush is similar to vunmap_range, but does not
@@ -503,21 +514,10 @@ static void vunmap_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
  */
 void __vunmap_range_noflush(unsigned long start, unsigned long end)
 {
-	unsigned long next;
-	pgd_t *pgd;
-	unsigned long addr = start;
 	pgtbl_mod_mask mask = 0;
 
-	BUG_ON(addr >= end);
-	pgd = pgd_offset_k(addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_bad(*pgd))
-			mask |= PGTBL_PGD_MODIFIED;
-		if (pgd_none_or_clear_bad(pgd))
-			continue;
-		vunmap_p4d_range(pgd, addr, next, &mask);
-	} while (pgd++, addr = next, addr != end);
+	BUG_ON(start >= end);
+	ptw_range(pgd_offset_k(start), start, end, &vunmap_ptw_ops, &mask);
 
 	if (mask & ARCH_PAGE_TABLE_SYNC_MASK)
 		arch_sync_kernel_mappings(start, end);
@@ -589,83 +589,84 @@ static int vmap_pages_pte_range(pmd_t *pmd, unsigned long addr,
 	return err;
 }
 
-static int vmap_pages_pmd_range(pud_t *pud, unsigned long addr,
-		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
-		pgtbl_mod_mask *mask)
-{
-	pmd_t *pmd;
-	unsigned long next;
+struct vmap_pages_ptw_ctx {
+	pgprot_t	prot;
+	struct page	**pages;
+	int		nr;
+	pgtbl_mod_mask	mask;
+};
 
-	pmd = pmd_alloc_track(&init_mm, pud, addr, mask);
-	if (!pmd)
-		return -ENOMEM;
-	do {
-		next = pmd_addr_end(addr, end);
-		if (vmap_pages_pte_range(pmd, addr, next, prot, pages, nr, mask))
-			return -ENOMEM;
-	} while (pmd++, addr = next, addr != end);
-	return 0;
+static int vmap_pages_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+				   unsigned long next, void *data)
+{
+	struct vmap_pages_ptw_ctx *ctx = data;
+
+	if (pgd_bad(*pgd))
+		ctx->mask |= PGTBL_PGD_MODIFIED;
+	return PTW_DESCEND;
 }
 
-static int vmap_pages_pud_range(p4d_t *p4d, unsigned long addr,
-		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
-		pgtbl_mod_mask *mask)
+static int vmap_pages_ptw_p4d_enter(pgd_t *pgd, unsigned long addr,
+				    unsigned long end, p4d_t **p4dp, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
+	struct vmap_pages_ptw_ctx *ctx = data;
 
-	pud = pud_alloc_track(&init_mm, p4d, addr, mask);
-	if (!pud)
-		return -ENOMEM;
-	do {
-		next = pud_addr_end(addr, end);
-		if (vmap_pages_pmd_range(pud, addr, next, prot, pages, nr, mask))
-			return -ENOMEM;
-	} while (pud++, addr = next, addr != end);
-	return 0;
+	*p4dp = p4d_alloc_track(&init_mm, pgd, addr, &ctx->mask);
+	return *p4dp ? PTW_DESCEND : -ENOMEM;
 }
 
-static int vmap_pages_p4d_range(pgd_t *pgd, unsigned long addr,
-		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
-		pgtbl_mod_mask *mask)
+static int vmap_pages_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+				    unsigned long end, pud_t **pudp, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
+	struct vmap_pages_ptw_ctx *ctx = data;
 
-	p4d = p4d_alloc_track(&init_mm, pgd, addr, mask);
-	if (!p4d)
-		return -ENOMEM;
-	do {
-		next = p4d_addr_end(addr, end);
-		if (vmap_pages_pud_range(p4d, addr, next, prot, pages, nr, mask))
-			return -ENOMEM;
-	} while (p4d++, addr = next, addr != end);
-	return 0;
+	*pudp = pud_alloc_track(&init_mm, p4d, addr, &ctx->mask);
+	return *pudp ? PTW_DESCEND : -ENOMEM;
 }
+
+static int vmap_pages_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+				    unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct vmap_pages_ptw_ctx *ctx = data;
+
+	*pmdp = pmd_alloc_track(&init_mm, pud, addr, &ctx->mask);
+	return *pmdp ? PTW_DESCEND : -ENOMEM;
+}
+
+static int vmap_pages_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+				    unsigned long next, void *data)
+{
+	struct vmap_pages_ptw_ctx *ctx = data;
+
+	if (vmap_pages_pte_range(pmd, *addr, next, ctx->prot, ctx->pages,
+				 &ctx->nr, &ctx->mask))
+		return -ENOMEM;
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops vmap_pages_ptw_ops = {
+	.pgd_step	= vmap_pages_ptw_pgd_step,
+	.p4d_enter	= vmap_pages_ptw_p4d_enter,
+	.pud_enter	= vmap_pages_ptw_pud_enter,
+	.pmd_enter	= vmap_pages_ptw_pmd_enter,
+	.pte_range	= vmap_pages_ptw_pte_range,
+};
 
 static int vmap_small_pages_range_noflush(unsigned long addr, unsigned long end,
 		pgprot_t prot, struct page **pages)
 {
-	unsigned long start = addr;
-	pgd_t *pgd;
-	unsigned long next;
-	int err = 0;
-	int nr = 0;
-	pgtbl_mod_mask mask = 0;
+	struct vmap_pages_ptw_ctx ctx = {
+		.prot	= prot,
+		.pages	= pages,
+	};
+	int err;
 
 	BUG_ON(addr >= end);
-	pgd = pgd_offset_k(addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_bad(*pgd))
-			mask |= PGTBL_PGD_MODIFIED;
-		err = vmap_pages_p4d_range(pgd, addr, next, prot, pages, &nr, &mask);
-		if (err)
-			break;
-	} while (pgd++, addr = next, addr != end);
+	err = ptw_range(pgd_offset_k(addr), addr, end,
+			&vmap_pages_ptw_ops, &ctx);
 
-	if (mask & ARCH_PAGE_TABLE_SYNC_MASK)
-		arch_sync_kernel_mappings(start, end);
+	if (ctx.mask & ARCH_PAGE_TABLE_SYNC_MASK)
+		arch_sync_kernel_mappings(addr, end);
 
 	return err;
 }

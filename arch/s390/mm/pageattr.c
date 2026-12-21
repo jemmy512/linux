@@ -7,6 +7,7 @@
 #include <linux/hugetlb.h>
 #include <linux/proc_fs.h>
 #include <linux/vmalloc.h>
+#include <linux/pagewalk.h>
 #include <linux/mm.h>
 #include <asm/cacheflush.h>
 #include <asm/facility.h>
@@ -227,47 +228,26 @@ static int split_pmd_page(pmd_t *pmdp, unsigned long addr)
 	return 0;
 }
 
-static int walk_pmd_level(pud_t *pudp, unsigned long addr, unsigned long end,
-			  unsigned long flags)
+static void modify_pmd_page(pmd_t *pmdp, unsigned long addr,
+			    unsigned long flags)
 {
-	pmd_t *pmdp, pmd, new;
-	unsigned long next;
-	bool need_split;
-	int rc = 0;
+	pmd_t new = pmdp_get(pmdp);
 
-	pmdp = pmd_offset(pudp, addr);
-	do {
-		pmd = pmdp_get(pmdp);
-		next = pmd_addr_end(addr, end);
-		if (pmd_none(pmd)) {
-			if (!is_identity_range(addr, next))
-				return -EINVAL;
-			goto skip;
-		}
-		if (pmd_leaf(pmd)) {
-			new = pmd_apply_flags(pmd, flags);
-			need_split = flags & SET_MEMORY_4K;
-			if (pmd_val(new) != pmd_val(pmd)) {
-				need_split |= addr & ~PMD_MASK;
-				need_split |= addr + PMD_SIZE > next;
-			}
-			if (need_split) {
-				rc = split_pmd_page(pmdp, addr);
-				if (rc)
-					return rc;
-				continue;
-			}
-			pmdp_replace_kernel(pmdp, new, addr);
-		} else {
-			rc = walk_pte_level(pmdp, addr, next, flags);
-			if (rc)
-				return rc;
-		}
-skip:
-		pmdp++;
-		addr = next;
-	} while (addr < end);
-	return rc;
+	if (flags & SET_MEMORY_RO)
+		new = pmd_wrprotect(new);
+	else if (flags & SET_MEMORY_RW)
+		new = pmd_mkwrite_novma(pmd_mkdirty(new));
+	if (flags & SET_MEMORY_NX)
+		new = set_pmd_bit(new, __pgprot(_SEGMENT_ENTRY_NOEXEC));
+	else if (flags & SET_MEMORY_X)
+		new = clear_pmd_bit(new, __pgprot(_SEGMENT_ENTRY_NOEXEC));
+	if (flags & SET_MEMORY_INV) {
+		new = set_pmd_bit(new, __pgprot(_SEGMENT_ENTRY_INVALID));
+	} else if (flags & SET_MEMORY_DEF) {
+		new = __pmd(pmd_val(new) & PMD_MASK);
+		new = set_pmd_bit(new, SEGMENT_KERNEL);
+	}
+	pgt_set((unsigned long *)pmdp, pmd_val(new), addr, CRDTE_DTT_SEGMENT);
 }
 
 int split_pud_page(pud_t *pudp, unsigned long addr)
@@ -300,93 +280,130 @@ int split_pud_page(pud_t *pudp, unsigned long addr)
 	return 0;
 }
 
-static int walk_pud_level(p4d_t *p4d, unsigned long addr, unsigned long end,
-			  unsigned long flags)
+static void modify_pud_page(pud_t *pudp, unsigned long addr,
+			    unsigned long flags)
 {
-	pud_t *pudp, pud, new;
-	unsigned long next;
-	bool need_split;
-	int rc = 0;
+	pud_t new = pudp_get(pudp);
 
-	pudp = pud_offset(p4d, addr);
-	do {
-		pud = pudp_get(pudp);
-		next = pud_addr_end(addr, end);
-		if (pud_none(pud)) {
-			if (!is_identity_range(addr, next))
-				return -EINVAL;
-			goto skip;
-		}
-		if (pud_leaf(pud)) {
-			new = pud_apply_flags(pud, flags);
-			need_split = flags & SET_MEMORY_4K;
-			if (pud_val(new) != pud_val(pud)) {
-				need_split |= addr & ~PUD_MASK;
-				need_split |= addr + PUD_SIZE > next;
-			}
-			if (need_split) {
-				rc = split_pud_page(pudp, addr);
-				if (rc)
-					break;
-				continue;
-			}
-			pudp_replace_kernel(pudp, new, addr);
-		} else {
-			rc = walk_pmd_level(pudp, addr, next, flags);
-		}
-skip:
-		pudp++;
-		addr = next;
-	} while (addr < end && !rc);
-	return rc;
+	if (flags & SET_MEMORY_RO)
+		new = pud_wrprotect(new);
+	else if (flags & SET_MEMORY_RW)
+		new = pud_mkwrite(pud_mkdirty(new));
+	if (flags & SET_MEMORY_NX)
+		new = set_pud_bit(new, __pgprot(_REGION_ENTRY_NOEXEC));
+	else if (flags & SET_MEMORY_X)
+		new = clear_pud_bit(new, __pgprot(_REGION_ENTRY_NOEXEC));
+	if (flags & SET_MEMORY_INV) {
+		new = set_pud_bit(new, __pgprot(_REGION_ENTRY_INVALID));
+	} else if (flags & SET_MEMORY_DEF) {
+		new = __pud(pud_val(new) & PUD_MASK);
+		new = set_pud_bit(new, REGION3_KERNEL);
+	}
+	pgt_set((unsigned long *)pudp, pud_val(new), addr, CRDTE_DTT_REGION3);
 }
 
-static int walk_p4d_level(pgd_t *pgd, unsigned long addr, unsigned long end,
-			  unsigned long flags)
+static int cpa_ptw_pgd_step(pgd_t *pgdp, unsigned long addr,
+			    unsigned long next, void *data)
 {
-	unsigned long next;
-	p4d_t *p4dp;
-	int rc = 0;
-
-	p4dp = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none(p4dp_get(p4dp))) {
-			if (!is_identity_range(addr, next))
-				return -EINVAL;
-			goto skip;
-		}
-		rc = walk_pud_level(p4dp, addr, next, flags);
-skip:
-		p4dp++;
-		addr = next;
-	} while (addr < end && !rc);
-	return rc;
+	if (pgd_none(pgdp_get(pgdp))) {
+		if (!is_identity_range(addr, next))
+			return -EINVAL;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
 }
+
+static int cpa_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+			    unsigned long next, void *data)
+{
+	if (p4d_none(p4dp_get(p4dp))) {
+		if (!is_identity_range(addr, next))
+			return -EINVAL;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int cpa_ptw_pud_step(pud_t *pudp, unsigned long addr,
+			    unsigned long next, void *data)
+{
+	unsigned long flags = *(unsigned long *)data;
+	pud_t pud = pudp_get(pudp);
+	int need_split, rc;
+
+	if (pud_none(pud)) {
+		if (!is_identity_range(addr, next))
+			return -EINVAL;
+		return PTW_CONTINUE;
+	}
+	if (pud_leaf(pud)) {
+		need_split  = !!(flags & SET_MEMORY_4K);
+		need_split |= !!(addr & ~PUD_MASK);
+		need_split |= !!(addr + PUD_SIZE > next);
+		if (need_split) {
+			rc = split_pud_page(pudp, addr);
+			if (rc)
+				return rc;
+			return PTW_DESCEND;
+		}
+		modify_pud_page(pudp, addr, flags);
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int cpa_ptw_pmd_step(pmd_t *pmdp, unsigned long addr,
+			    unsigned long next, void *data)
+{
+	unsigned long flags = *(unsigned long *)data;
+	pmd_t pmd = pmdp_get(pmdp);
+	int need_split, rc;
+
+	if (pmd_none(pmd)) {
+		if (!is_identity_range(addr, next))
+			return -EINVAL;
+		return PTW_CONTINUE;
+	}
+	if (pmd_leaf(pmd)) {
+		need_split  = !!(flags & SET_MEMORY_4K);
+		need_split |= !!(addr & ~PMD_MASK);
+		need_split |= !!(addr + PMD_SIZE > next);
+		if (need_split) {
+			rc = split_pmd_page(pmdp, addr);
+			if (rc)
+				return rc;
+			return PTW_DESCEND;
+		}
+		modify_pmd_page(pmdp, addr, flags);
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int cpa_ptw_pte_range(pmd_t *pmdp, unsigned long *addr,
+			     unsigned long next, void *data)
+{
+	unsigned long flags = *(unsigned long *)data;
+
+	return walk_pte_level(pmdp, *addr, next, flags);
+}
+
+static const struct ptw_ops cpa_ptw_ops = {
+	.pgd_step	= cpa_ptw_pgd_step,
+	.p4d_step	= cpa_ptw_p4d_step,
+	.pud_step	= cpa_ptw_pud_step,
+	.pmd_step	= cpa_ptw_pmd_step,
+	.pte_range	= cpa_ptw_pte_range,
+};
+
+DEFINE_MUTEX(cpa_mutex);
 
 static int change_page_attr(unsigned long addr, unsigned long end,
 			    unsigned long flags)
 {
-	unsigned long next;
-	pgd_t *pgdp;
-	int rc = 0;
-
-	pgdp = pgd_offset_k(addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none(pgdp_get(pgdp))) {
-			if (!is_identity_range(addr, next))
-				return -EINVAL;
-			goto skip;
-		}
-		rc = walk_p4d_level(pgdp, addr, next, flags);
-		if (rc)
-			break;
-skip:
-		pgdp++;
-		addr = next;
-	} while (addr < end && !rc);
-	return rc;
+	if (addr >= end)
+		return 0;
+	return ptw_range(pgd_offset_k(addr), addr, end, &cpa_ptw_ops, &flags);
 }
 
 #define PTE_COLLAPSE_BITS	(PAGE_MASK | _PAGE_PROTECT | _PAGE_NOEXEC | \

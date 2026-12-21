@@ -182,93 +182,37 @@ static void free_pte_range(struct mmu_gather *tlb, pmd_t *pmd,
 	mm_dec_nr_ptes(tlb->mm);
 }
 
-static inline void free_pmd_range(struct mmu_gather *tlb, pud_t *pud,
-				unsigned long addr, unsigned long end,
-				unsigned long floor, unsigned long ceiling)
+struct free_ptw_ctx {
+	struct mmu_gather	*tlb;
+	unsigned long		floor;
+	unsigned long		ceiling;
+};
+
+static int free_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			     unsigned long next, void *data)
 {
-	pmd_t *pmd;
-	unsigned long next;
-	unsigned long start;
-
-	start = addr;
-	pmd = pmd_offset(pud, addr);
-	do {
-		next = pmd_addr_end(addr, end);
-		if (pmd_none_or_clear_bad(pmd))
-			continue;
-		free_pte_range(tlb, pmd, addr);
-	} while (pmd++, addr = next, addr != end);
-
-	start &= PUD_MASK;
-	if (start < floor)
-		return;
-	if (ceiling) {
-		ceiling &= PUD_MASK;
-		if (!ceiling)
-			return;
-	}
-	if (end - 1 > ceiling - 1)
-		return;
-
-	pmd = pmd_offset(pud, start);
-	pud_clear(pud);
-	pmd_free_tlb(tlb, pmd, start);
-	mm_dec_nr_pmds(tlb->mm);
+	if (pgd_none_or_clear_bad(pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
 
-static inline void free_pud_range(struct mmu_gather *tlb, p4d_t *p4d,
-				unsigned long addr, unsigned long end,
-				unsigned long floor, unsigned long ceiling)
+static int free_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			     unsigned long next, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
-	unsigned long start;
-
-	start = addr;
-	pud = pud_offset(p4d, addr);
-	do {
-		next = pud_addr_end(addr, end);
-		if (pud_none_or_clear_bad(pud))
-			continue;
-		free_pmd_range(tlb, pud, addr, next, floor, ceiling);
-	} while (pud++, addr = next, addr != end);
-
-	start &= P4D_MASK;
-	if (start < floor)
-		return;
-	if (ceiling) {
-		ceiling &= P4D_MASK;
-		if (!ceiling)
-			return;
-	}
-	if (end - 1 > ceiling - 1)
-		return;
-
-	pud = pud_offset(p4d, start);
-	p4d_clear(p4d);
-	pud_free_tlb(tlb, pud, start);
-	mm_dec_nr_puds(tlb->mm);
+	if (p4d_none_or_clear_bad(p4d))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
 
-static inline void free_p4d_range(struct mmu_gather *tlb, pgd_t *pgd,
-				unsigned long addr, unsigned long end,
-				unsigned long floor, unsigned long ceiling)
+static void free_ptw_p4d_exit(pgd_t *pgd, unsigned long start,
+			      unsigned long end, void *data)
 {
+	struct free_ptw_ctx *ctx = data;
+	unsigned long ceiling = ctx->ceiling;
 	p4d_t *p4d;
-	unsigned long next;
-	unsigned long start;
-
-	start = addr;
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none_or_clear_bad(p4d))
-			continue;
-		free_pud_range(tlb, p4d, addr, next, floor, ceiling);
-	} while (p4d++, addr = next, addr != end);
 
 	start &= PGDIR_MASK;
-	if (start < floor)
+	if (start < ctx->floor)
 		return;
 	if (ceiling) {
 		ceiling &= PGDIR_MASK;
@@ -280,8 +224,85 @@ static inline void free_p4d_range(struct mmu_gather *tlb, pgd_t *pgd,
 
 	p4d = p4d_offset(pgd, start);
 	pgd_clear(pgd);
-	p4d_free_tlb(tlb, p4d, start);
+	p4d_free_tlb(ctx->tlb, p4d, start);
 }
+
+static int free_ptw_pud_step(pud_t *pud, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	if (pud_none_or_clear_bad(pud))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static void free_ptw_pud_exit(p4d_t *p4d, unsigned long start,
+			      unsigned long end, void *data)
+{
+	struct free_ptw_ctx *ctx = data;
+	unsigned long ceiling = ctx->ceiling;
+	pud_t *pud;
+
+	start &= P4D_MASK;
+	if (start < ctx->floor)
+		return;
+	if (ceiling) {
+		ceiling &= P4D_MASK;
+		if (!ceiling)
+			return;
+	}
+	if (end - 1 > ceiling - 1)
+		return;
+
+	pud = pud_offset(p4d, start);
+	p4d_clear(p4d);
+	pud_free_tlb(ctx->tlb, pud, start);
+	mm_dec_nr_puds(ctx->tlb->mm);
+}
+
+static int free_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	struct free_ptw_ctx *ctx = data;
+
+	if (pmd_none_or_clear_bad(pmd))
+		return PTW_CONTINUE;
+	free_pte_range(ctx->tlb, pmd, addr);
+	return PTW_DESCEND;
+}
+
+static void free_ptw_pmd_exit(pud_t *pud, unsigned long start,
+			      unsigned long end, void *data)
+{
+	struct free_ptw_ctx *ctx = data;
+	unsigned long ceiling = ctx->ceiling;
+	pmd_t *pmd;
+
+	start &= PUD_MASK;
+	if (start < ctx->floor)
+		return;
+	if (ceiling) {
+		ceiling &= PUD_MASK;
+		if (!ceiling)
+			return;
+	}
+	if (end - 1 > ceiling - 1)
+		return;
+
+	pmd = pmd_offset(pud, start);
+	pud_clear(pud);
+	pmd_free_tlb(ctx->tlb, pmd, start);
+	mm_dec_nr_pmds(ctx->tlb->mm);
+}
+
+static const struct ptw_ops free_ptw_ops = {
+	.pgd_step	= free_ptw_pgd_step,
+	.p4d_step	= free_ptw_p4d_step,
+	.p4d_exit	= free_ptw_p4d_exit,
+	.pud_step	= free_ptw_pud_step,
+	.pud_exit	= free_ptw_pud_exit,
+	.pmd_step	= free_ptw_pmd_step,
+	.pmd_exit	= free_ptw_pmd_exit,
+};
 
 /**
  * free_pgd_range - Unmap and free page tables in the range
@@ -299,8 +320,7 @@ void free_pgd_range(struct mmu_gather *tlb,
 			unsigned long addr, unsigned long end,
 			unsigned long floor, unsigned long ceiling)
 {
-	pgd_t *pgd;
-	unsigned long next;
+	struct free_ptw_ctx ctx;
 
 	/*
 	 * The next few lines have given us lots of grief...
@@ -348,13 +368,12 @@ void free_pgd_range(struct mmu_gather *tlb,
 	 * (see pte_free_tlb()), flush the tlb if we need
 	 */
 	tlb_change_page_size(tlb, PAGE_SIZE);
-	pgd = pgd_offset(tlb->mm, addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none_or_clear_bad(pgd))
-			continue;
-		free_p4d_range(tlb, pgd, addr, next, floor, ceiling);
-	} while (pgd++, addr = next, addr != end);
+	ctx = (struct free_ptw_ctx){
+		.tlb		= tlb,
+		.floor		= floor,
+		.ceiling	= ceiling,
+	};
+	ptw_range(pgd_offset(tlb->mm, addr), addr, end, &free_ptw_ops, &ctx);
 }
 
 /**
@@ -1437,101 +1456,158 @@ out:
 	return ret;
 }
 
-static inline int
-copy_pmd_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
-	       pud_t *dst_pud, pud_t *src_pud, unsigned long addr,
-	       unsigned long end)
+struct copy_ptw_ctx {
+	struct vm_area_struct	*dst_vma;
+	struct vm_area_struct	*src_vma;
+	pgd_t			*dst_pgd;
+	p4d_t			*dst_p4d;
+	pud_t			*dst_pud;
+	pmd_t			*dst_pmd;
+};
+
+static int copy_ptw_pgd_step(pgd_t *src_pgd, unsigned long addr,
+			     unsigned long next, void *data)
 {
-	struct mm_struct *dst_mm = dst_vma->vm_mm;
-	struct mm_struct *src_mm = src_vma->vm_mm;
-	pmd_t *src_pmd, *dst_pmd;
-	unsigned long next;
-
-	dst_pmd = pmd_alloc(dst_mm, dst_pud, addr);
-	if (!dst_pmd)
-		return -ENOMEM;
-	src_pmd = pmd_offset(src_pud, addr);
-	do {
-		next = pmd_addr_end(addr, end);
-		if (pmd_is_huge(*src_pmd)) {
-			int err;
-
-			VM_BUG_ON_VMA(next-addr != HPAGE_PMD_SIZE, src_vma);
-			err = copy_huge_pmd(dst_mm, src_mm, dst_pmd, src_pmd,
-					    addr, dst_vma, src_vma);
-			if (err == -ENOMEM)
-				return -ENOMEM;
-			if (!err)
-				continue;
-			/* fall through */
-		}
-		if (pmd_none_or_clear_bad(src_pmd))
-			continue;
-		if (copy_pte_range(dst_vma, src_vma, dst_pmd, src_pmd,
-				   addr, next))
-			return -ENOMEM;
-	} while (dst_pmd++, src_pmd++, addr = next, addr != end);
-	return 0;
+	if (pgd_none_or_clear_bad(src_pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
 
-static inline int
-copy_pud_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
-	       p4d_t *dst_p4d, p4d_t *src_p4d, unsigned long addr,
-	       unsigned long end)
+static void copy_ptw_pgd_post(pgd_t *src_pgd, unsigned long addr,
+			      unsigned long next, void *data)
 {
-	struct mm_struct *dst_mm = dst_vma->vm_mm;
-	pud_t *src_pud, *dst_pud;
-	unsigned long next;
+	struct copy_ptw_ctx *ctx = data;
 
-	dst_pud = pud_alloc(dst_mm, dst_p4d, addr);
-	if (!dst_pud)
-		return -ENOMEM;
-	src_pud = pud_offset(src_p4d, addr);
-	do {
-		next = pud_addr_end(addr, end);
-		if (pud_trans_huge(*src_pud)) {
-			int err;
-
-			VM_BUG_ON_VMA(next-addr != HPAGE_PUD_SIZE, src_vma);
-			err = copy_huge_pud(dst_vma, src_vma, dst_pud, src_pud, addr);
-			if (err == -ENOMEM)
-				return -ENOMEM;
-			if (!err)
-				continue;
-			/* fall through */
-		}
-		if (pud_none_or_clear_bad(src_pud))
-			continue;
-		if (copy_pmd_range(dst_vma, src_vma, dst_pud, src_pud,
-				   addr, next))
-			return -ENOMEM;
-	} while (dst_pud++, src_pud++, addr = next, addr != end);
-	return 0;
+	ctx->dst_pgd++;
 }
 
-static inline int
-copy_p4d_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
-	       pgd_t *dst_pgd, pgd_t *src_pgd, unsigned long addr,
-	       unsigned long end)
+static int copy_ptw_p4d_enter(pgd_t *src_pgd, unsigned long addr,
+			      unsigned long end, p4d_t **p4dp, void *data)
 {
-	struct mm_struct *dst_mm = dst_vma->vm_mm;
-	p4d_t *src_p4d, *dst_p4d;
-	unsigned long next;
+	struct copy_ptw_ctx *ctx = data;
 
-	dst_p4d = p4d_alloc(dst_mm, dst_pgd, addr);
-	if (!dst_p4d)
-		return -ENOMEM;
-	src_p4d = p4d_offset(src_pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none_or_clear_bad(src_p4d))
-			continue;
-		if (copy_pud_range(dst_vma, src_vma, dst_p4d, src_p4d,
-				   addr, next))
-			return -ENOMEM;
-	} while (dst_p4d++, src_p4d++, addr = next, addr != end);
-	return 0;
+	ctx->dst_p4d = p4d_alloc(ctx->dst_vma->vm_mm, ctx->dst_pgd, addr);
+	return ctx->dst_p4d ? PTW_DESCEND : -ENOMEM;
 }
+
+static int copy_ptw_p4d_step(p4d_t *src_p4d, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	if (p4d_none_or_clear_bad(src_p4d))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static void copy_ptw_p4d_post(p4d_t *src_p4d, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	ctx->dst_p4d++;
+}
+
+static int copy_ptw_pud_enter(p4d_t *src_p4d, unsigned long addr,
+			      unsigned long end, pud_t **pudp, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	ctx->dst_pud = pud_alloc(ctx->dst_vma->vm_mm, ctx->dst_p4d, addr);
+	return ctx->dst_pud ? PTW_DESCEND : -ENOMEM;
+}
+
+static int copy_ptw_pud_step(pud_t *src_pud, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	if (pud_trans_huge(*src_pud)) {
+		int err;
+
+		VM_WARN_ON_ONCE(next - addr != HPAGE_PUD_SIZE);
+		err = copy_huge_pud(ctx->dst_vma, ctx->src_vma, ctx->dst_pud,
+				    src_pud, addr);
+		if (err == -ENOMEM)
+			return -ENOMEM;
+		if (!err)
+			return PTW_CONTINUE;
+	}
+	if (pud_none_or_clear_bad(src_pud))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static void copy_ptw_pud_post(pud_t *src_pud, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	ctx->dst_pud++;
+}
+
+static int copy_ptw_pmd_enter(pud_t *src_pud, unsigned long addr,
+			      unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	ctx->dst_pmd = pmd_alloc(ctx->dst_vma->vm_mm, ctx->dst_pud, addr);
+	return ctx->dst_pmd ? PTW_DESCEND : -ENOMEM;
+}
+
+static int copy_ptw_pmd_step(pmd_t *src_pmd, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	if (pmd_is_huge(*src_pmd)) {
+		int err;
+
+		VM_WARN_ON_ONCE(next - addr != HPAGE_PMD_SIZE);
+		err = copy_huge_pmd(ctx->dst_vma->vm_mm, ctx->src_vma->vm_mm,
+				    ctx->dst_pmd, src_pmd, addr,
+				    ctx->dst_vma, ctx->src_vma);
+		if (err == -ENOMEM)
+			return -ENOMEM;
+		if (!err)
+			return PTW_CONTINUE;
+	}
+	if (pmd_none_or_clear_bad(src_pmd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static void copy_ptw_pmd_post(pmd_t *src_pmd, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	ctx->dst_pmd++;
+}
+
+static int copy_ptw_pte_range(pmd_t *src_pmd, unsigned long *addr,
+			      unsigned long next, void *data)
+{
+	struct copy_ptw_ctx *ctx = data;
+
+	if (copy_pte_range(ctx->dst_vma, ctx->src_vma, ctx->dst_pmd, src_pmd,
+			   *addr, next))
+		return -ENOMEM;
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops copy_ptw_ops = {
+	.pgd_step	= copy_ptw_pgd_step,
+	.pgd_post	= copy_ptw_pgd_post,
+	.p4d_enter	= copy_ptw_p4d_enter,
+	.p4d_step	= copy_ptw_p4d_step,
+	.p4d_post	= copy_ptw_p4d_post,
+	.pud_enter	= copy_ptw_pud_enter,
+	.pud_step	= copy_ptw_pud_step,
+	.pud_post	= copy_ptw_pud_post,
+	.pmd_enter	= copy_ptw_pmd_enter,
+	.pmd_step	= copy_ptw_pmd_step,
+	.pmd_post	= copy_ptw_pmd_post,
+	.pte_range	= copy_ptw_pte_range,
+};
 
 /*
  * Return true if the vma needs to copy the pgtable during this fork().  Return
@@ -1566,13 +1642,16 @@ vma_needs_copy(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 int
 copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 {
-	pgd_t *src_pgd, *dst_pgd;
 	unsigned long addr = src_vma->vm_start;
 	unsigned long end = src_vma->vm_end;
 	struct mm_struct *dst_mm = dst_vma->vm_mm;
 	struct mm_struct *src_mm = src_vma->vm_mm;
 	struct mmu_notifier_range range;
-	unsigned long next;
+	struct copy_ptw_ctx ctx = {
+		.dst_vma	= dst_vma,
+		.src_vma	= src_vma,
+		.dst_pgd	= pgd_offset(dst_mm, addr),
+	};
 	bool is_cow;
 	int ret;
 
@@ -1605,19 +1684,8 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 		raw_write_seqcount_begin(&src_mm->write_protect_seq);
 	}
 
-	ret = 0;
-	dst_pgd = pgd_offset(dst_mm, addr);
-	src_pgd = pgd_offset(src_mm, addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none_or_clear_bad(src_pgd))
-			continue;
-		if (unlikely(copy_p4d_range(dst_vma, src_vma, dst_pgd, src_pgd,
-					    addr, next))) {
-			ret = -ENOMEM;
-			break;
-		}
-	} while (dst_pgd++, src_pgd++, addr = next, addr != end);
+	ret = ptw_range(pgd_offset(src_mm, addr), addr, end,
+			&copy_ptw_ops, &ctx);
 
 	if (is_cow) {
 		raw_write_seqcount_end(&src_mm->write_protect_seq);
@@ -2101,90 +2169,102 @@ retry:
 	return addr;
 }
 
-static inline unsigned long zap_pmd_range(struct mmu_gather *tlb,
-				struct vm_area_struct *vma, pud_t *pud,
-				unsigned long addr, unsigned long end,
-				struct zap_details *details)
+struct zap_ptw_ctx {
+	struct mmu_gather	*tlb;
+	struct vm_area_struct	*vma;
+	struct zap_details	*details;
+};
+
+static int zap_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			    unsigned long next, void *data)
 {
-	pmd_t *pmd;
-	unsigned long next;
-
-	pmd = pmd_offset(pud, addr);
-	do {
-		next = pmd_addr_end(addr, end);
-		if (pmd_is_huge(*pmd)) {
-			if (next - addr != HPAGE_PMD_SIZE)
-				__split_huge_pmd(vma, pmd, addr, false);
-			else if (zap_huge_pmd(tlb, vma, pmd, addr)) {
-				addr = next;
-				continue;
-			}
-			/* We already synchronized with concurrent zapping. */
-			if (pmd_none(*pmd)) {
-				addr = next;
-				continue;
-			}
-			/* fall through */
-		} else if (pmd_none(*pmd)) {
-			if (details && details->single_folio)
-				sync_with_folio_pmd_zap(tlb->mm, pmd);
-			addr = next;
-			continue;
-		}
-		addr = zap_pte_range(tlb, vma, pmd, addr, next, details);
-		if (addr != next)
-			pmd--;
-	} while (pmd++, cond_resched(), addr != end);
-
-	return addr;
+	if (pgd_none_or_clear_bad(pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
 }
 
-static inline unsigned long zap_pud_range(struct mmu_gather *tlb,
-				struct vm_area_struct *vma, p4d_t *p4d,
-				unsigned long addr, unsigned long end,
-				struct zap_details *details)
+static int zap_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			    unsigned long next, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
+	if (p4d_none_or_clear_bad(p4d))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
 
-	pud = pud_offset(p4d, addr);
-	do {
-		next = pud_addr_end(addr, end);
-		if (pud_trans_huge(*pud)) {
-			if (next - addr != HPAGE_PUD_SIZE)
-				split_huge_pud(vma, pud, addr);
-			else if (zap_huge_pud(tlb, vma, pud, addr))
-				goto next;
-			/* fall through */
-		}
-		if (pud_none_or_clear_bad(pud))
-			continue;
-		next = zap_pmd_range(tlb, vma, pud, addr, next, details);
-next:
+static int zap_ptw_pud_step(pud_t *pud, unsigned long addr,
+			    unsigned long next, void *data)
+{
+	struct zap_ptw_ctx *ctx = data;
+
+	if (pud_trans_huge(*pud)) {
+		if (next - addr != HPAGE_PUD_SIZE)
+			split_huge_pud(ctx->vma, pud, addr);
+		else if (zap_huge_pud(ctx->tlb, ctx->vma, pud, addr))
+			return PTW_CONTINUE;
+		/* fall through */
+	}
+	if (pud_none_or_clear_bad(pud))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static void zap_ptw_pud_post(pud_t *pud, unsigned long addr,
+			     unsigned long next, void *data)
+{
+	cond_resched();
+}
+
+static int zap_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			    unsigned long next, void *data)
+{
+	struct zap_ptw_ctx *ctx = data;
+
+	if (pmd_is_huge(*pmd)) {
+		if (next - addr != HPAGE_PMD_SIZE)
+			__split_huge_pmd(ctx->vma, pmd, addr, false);
+		else if (zap_huge_pmd(ctx->tlb, ctx->vma, pmd, addr))
+			return PTW_CONTINUE;
+		/* We already synchronized with concurrent zapping. */
+		if (pmd_none(*pmd))
+			return PTW_CONTINUE;
+		/* fall through */
+	} else if (pmd_none(*pmd)) {
+		if (ctx->details && ctx->details->single_folio)
+			sync_with_folio_pmd_zap(ctx->tlb->mm, pmd);
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int zap_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+			     unsigned long next, void *data)
+{
+	struct zap_ptw_ctx *ctx = data;
+
+	*addr = zap_pte_range(ctx->tlb, ctx->vma, pmd, *addr, next,
+			      ctx->details);
+	if (*addr != next) {
 		cond_resched();
-	} while (pud++, addr = next, addr != end);
-
-	return addr;
+		return PTW_AGAIN;
+	}
+	return PTW_DESCEND;
 }
 
-static inline unsigned long zap_p4d_range(struct mmu_gather *tlb,
-				struct vm_area_struct *vma, pgd_t *pgd,
-				unsigned long addr, unsigned long end,
-				struct zap_details *details)
+static void zap_ptw_pmd_post(pmd_t *pmd, unsigned long addr,
+			     unsigned long next, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
-
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none_or_clear_bad(p4d))
-			continue;
-		next = zap_pud_range(tlb, vma, p4d, addr, next, details);
-	} while (p4d++, addr = next, addr != end);
-
-	return addr;
+	cond_resched();
 }
+
+static const struct ptw_ops zap_ptw_ops = {
+	.pgd_step	= zap_ptw_pgd_step,
+	.p4d_step	= zap_ptw_p4d_step,
+	.pud_step	= zap_ptw_pud_step,
+	.pud_post	= zap_ptw_pud_post,
+	.pmd_step	= zap_ptw_pmd_step,
+	.pte_range	= zap_ptw_pte_range,
+	.pmd_post	= zap_ptw_pmd_post,
+};
 
 static void __zap_vma_range(struct mmu_gather *tlb, struct vm_area_struct *vma,
 		unsigned long start, unsigned long end,
@@ -2211,17 +2291,15 @@ static void __zap_vma_range(struct mmu_gather *tlb, struct vm_area_struct *vma,
 			return;
 		__unmap_hugepage_range(tlb, vma, start, end, NULL, zap_flags);
 	} else {
-		unsigned long next, addr = start;
-		pgd_t *pgd;
+		struct zap_ptw_ctx ctx = {
+			.tlb		= tlb,
+			.vma		= vma,
+			.details	= details,
+		};
 
 		tlb_start_vma(tlb, vma);
-		pgd = pgd_offset(vma->vm_mm, addr);
-		do {
-			next = pgd_addr_end(addr, end);
-			if (pgd_none_or_clear_bad(pgd))
-				continue;
-			next = zap_p4d_range(tlb, vma, pgd, addr, next, details);
-		} while (pgd++, addr = next, addr != end);
+		ptw_range(pgd_offset(vma->vm_mm, start), start, end,
+			  &zap_ptw_ops, &ctx);
 		tlb_end_vma(tlb, vma);
 	}
 }
@@ -3150,72 +3228,58 @@ static int remap_pte_range(struct mm_struct *mm, pmd_t *pmd,
 	return err;
 }
 
-static inline int remap_pmd_range(struct mm_struct *mm, pud_t *pud,
-			unsigned long addr, unsigned long end,
-			unsigned long pfn, pgprot_t prot)
-{
-	pmd_t *pmd;
-	unsigned long next;
-	int err;
+struct remap_ptw_ctx {
+	struct mm_struct	*mm;
+	unsigned long		pfn_base;
+	pgprot_t		prot;
+};
 
-	pfn -= addr >> PAGE_SHIFT;
-	pmd = pmd_alloc(mm, pud, addr);
-	if (!pmd)
-		return -ENOMEM;
-	VM_BUG_ON(pmd_trans_huge(*pmd));
-	do {
-		next = pmd_addr_end(addr, end);
-		err = remap_pte_range(mm, pmd, addr, next,
-				pfn + (addr >> PAGE_SHIFT), prot);
-		if (err)
-			return err;
-	} while (pmd++, addr = next, addr != end);
-	return 0;
+static int remap_ptw_p4d_enter(pgd_t *pgd, unsigned long addr,
+			       unsigned long end, p4d_t **p4dp, void *data)
+{
+	struct remap_ptw_ctx *ctx = data;
+
+	*p4dp = p4d_alloc(ctx->mm, pgd, addr);
+	return *p4dp ? PTW_DESCEND : -ENOMEM;
 }
 
-static inline int remap_pud_range(struct mm_struct *mm, p4d_t *p4d,
-			unsigned long addr, unsigned long end,
-			unsigned long pfn, pgprot_t prot)
+static int remap_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+			       unsigned long end, pud_t **pudp, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
-	int err;
+	struct remap_ptw_ctx *ctx = data;
 
-	pfn -= addr >> PAGE_SHIFT;
-	pud = pud_alloc(mm, p4d, addr);
-	if (!pud)
-		return -ENOMEM;
-	do {
-		next = pud_addr_end(addr, end);
-		err = remap_pmd_range(mm, pud, addr, next,
-				pfn + (addr >> PAGE_SHIFT), prot);
-		if (err)
-			return err;
-	} while (pud++, addr = next, addr != end);
-	return 0;
+	*pudp = pud_alloc(ctx->mm, p4d, addr);
+	return *pudp ? PTW_DESCEND : -ENOMEM;
 }
 
-static inline int remap_p4d_range(struct mm_struct *mm, pgd_t *pgd,
-			unsigned long addr, unsigned long end,
-			unsigned long pfn, pgprot_t prot)
+static int remap_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+			       unsigned long end, pmd_t **pmdp, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
-	int err;
+	struct remap_ptw_ctx *ctx = data;
 
-	pfn -= addr >> PAGE_SHIFT;
-	p4d = p4d_alloc(mm, pgd, addr);
-	if (!p4d)
+	*pmdp = pmd_alloc(ctx->mm, pud, addr);
+	if (!*pmdp)
 		return -ENOMEM;
-	do {
-		next = p4d_addr_end(addr, end);
-		err = remap_pud_range(mm, p4d, addr, next,
-				pfn + (addr >> PAGE_SHIFT), prot);
-		if (err)
-			return err;
-	} while (p4d++, addr = next, addr != end);
-	return 0;
+	VM_WARN_ON_ONCE(pmd_trans_huge(**pmdp));
+	return PTW_DESCEND;
 }
+
+static int remap_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+			       unsigned long next, void *data)
+{
+	struct remap_ptw_ctx *ctx = data;
+
+	return remap_pte_range(ctx->mm, pmd, *addr, next,
+			       ctx->pfn_base + (*addr >> PAGE_SHIFT),
+			       ctx->prot);
+}
+
+static const struct ptw_ops remap_ptw_ops = {
+	.p4d_enter	= remap_ptw_p4d_enter,
+	.pud_enter	= remap_ptw_pud_enter,
+	.pmd_enter	= remap_ptw_pmd_enter,
+	.pte_range	= remap_ptw_pte_range,
+};
 
 static int get_remap_pgoff(bool is_cow, unsigned long addr,
 		unsigned long end, unsigned long vm_start, unsigned long vm_end,
@@ -3239,30 +3303,25 @@ static int get_remap_pgoff(bool is_cow, unsigned long addr,
 static int remap_pfn_range_internal(struct vm_area_struct *vma, unsigned long addr,
 		unsigned long pfn, unsigned long size, pgprot_t prot)
 {
-	pgd_t *pgd;
-	unsigned long next;
 	unsigned long end = addr + PAGE_ALIGN(size);
 	struct mm_struct *mm = vma->vm_mm;
-	int err;
+	struct remap_ptw_ctx ctx;
 
 	if (WARN_ON_ONCE(!PAGE_ALIGNED(addr)))
 		return -EINVAL;
 
 	VM_WARN_ON_ONCE(!vma_test_all_mask(vma, VMA_REMAP_FLAGS));
 
-	BUG_ON(addr >= end);
-	pfn -= addr >> PAGE_SHIFT;
-	pgd = pgd_offset(mm, addr);
-	flush_cache_range(vma, addr, end);
-	do {
-		next = pgd_addr_end(addr, end);
-		err = remap_p4d_range(mm, pgd, addr, next,
-				pfn + (addr >> PAGE_SHIFT), prot);
-		if (err)
-			return err;
-	} while (pgd++, addr = next, addr != end);
+	if (WARN_ON_ONCE(addr >= end))
+		return -EINVAL;
 
-	return 0;
+	ctx = (struct remap_ptw_ctx){
+		.mm		= mm,
+		.pfn_base	= pfn - (addr >> PAGE_SHIFT),
+		.prot		= prot,
+	};
+	flush_cache_range(vma, addr, end);
+	return ptw_range(pgd_offset(mm, addr), addr, end, &remap_ptw_ops, &ctx);
 }
 
 /*
@@ -3567,151 +3626,164 @@ static int apply_to_pte_range(struct mm_struct *mm, pmd_t *pmd,
 	return err;
 }
 
-static int apply_to_pmd_range(struct mm_struct *mm, pud_t *pud,
-				     unsigned long addr, unsigned long end,
-				     pte_fn_t fn, void *data, bool create,
-				     pgtbl_mod_mask *mask)
+struct apply_ptw_ctx {
+	struct mm_struct	*mm;
+	pte_fn_t		fn;
+	void			*data;
+	bool			create;
+	pgtbl_mod_mask		mask;
+};
+
+static int apply_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			      unsigned long next, void *data)
 {
-	pmd_t *pmd;
-	unsigned long next;
-	int err = 0;
+	struct apply_ptw_ctx *ctx = data;
 
-	BUG_ON(pud_leaf(*pud));
-
-	if (create) {
-		pmd = pmd_alloc_track(mm, pud, addr, mask);
-		if (!pmd)
-			return -ENOMEM;
-	} else {
-		pmd = pmd_offset(pud, addr);
+	if (pgd_none(*pgd) && !ctx->create)
+		return PTW_CONTINUE;
+	if (WARN_ON_ONCE(pgd_leaf(*pgd)))
+		return -EINVAL;
+	if (!pgd_none(*pgd) && WARN_ON_ONCE(pgd_bad(*pgd))) {
+		if (!ctx->create)
+			return PTW_CONTINUE;
+		pgd_clear_bad(pgd);
 	}
-	do {
-		next = pmd_addr_end(addr, end);
-		if (pmd_none(*pmd) && !create)
-			continue;
-		if (WARN_ON_ONCE(pmd_leaf(*pmd)))
-			return -EINVAL;
-		if (!pmd_none(*pmd) && WARN_ON_ONCE(pmd_bad(*pmd))) {
-			if (!create)
-				continue;
-			pmd_clear_bad(pmd);
-		}
-		err = apply_to_pte_range(mm, pmd, addr, next,
-					 fn, data, create, mask);
-		if (err)
-			break;
-	} while (pmd++, addr = next, addr != end);
-
-	return err;
+	return PTW_DESCEND;
 }
 
-static int apply_to_pud_range(struct mm_struct *mm, p4d_t *p4d,
-				     unsigned long addr, unsigned long end,
-				     pte_fn_t fn, void *data, bool create,
-				     pgtbl_mod_mask *mask)
+static int apply_ptw_p4d_enter(pgd_t *pgd, unsigned long addr,
+			       unsigned long end, p4d_t **p4dp, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
-	int err = 0;
+	struct apply_ptw_ctx *ctx = data;
 
-	if (create) {
-		pud = pud_alloc_track(mm, p4d, addr, mask);
-		if (!pud)
+	if (ctx->create) {
+		*p4dp = p4d_alloc_track(ctx->mm, pgd, addr, &ctx->mask);
+		if (!*p4dp)
 			return -ENOMEM;
-	} else {
-		pud = pud_offset(p4d, addr);
 	}
-	do {
-		next = pud_addr_end(addr, end);
-		if (pud_none(*pud) && !create)
-			continue;
-		if (WARN_ON_ONCE(pud_leaf(*pud)))
-			return -EINVAL;
-		if (!pud_none(*pud) && WARN_ON_ONCE(pud_bad(*pud))) {
-			if (!create)
-				continue;
-			pud_clear_bad(pud);
-		}
-		err = apply_to_pmd_range(mm, pud, addr, next,
-					 fn, data, create, mask);
-		if (err)
-			break;
-	} while (pud++, addr = next, addr != end);
-
-	return err;
+	return PTW_DESCEND;
 }
 
-static int apply_to_p4d_range(struct mm_struct *mm, pgd_t *pgd,
-				     unsigned long addr, unsigned long end,
-				     pte_fn_t fn, void *data, bool create,
-				     pgtbl_mod_mask *mask)
+static int apply_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			      unsigned long next, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
-	int err = 0;
+	struct apply_ptw_ctx *ctx = data;
 
-	if (create) {
-		p4d = p4d_alloc_track(mm, pgd, addr, mask);
-		if (!p4d)
-			return -ENOMEM;
-	} else {
-		p4d = p4d_offset(pgd, addr);
+	if (p4d_none(*p4d) && !ctx->create)
+		return PTW_CONTINUE;
+	if (WARN_ON_ONCE(p4d_leaf(*p4d)))
+		return -EINVAL;
+	if (!p4d_none(*p4d) && WARN_ON_ONCE(p4d_bad(*p4d))) {
+		if (!ctx->create)
+			return PTW_CONTINUE;
+		p4d_clear_bad(p4d);
 	}
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none(*p4d) && !create)
-			continue;
-		if (WARN_ON_ONCE(p4d_leaf(*p4d)))
-			return -EINVAL;
-		if (!p4d_none(*p4d) && WARN_ON_ONCE(p4d_bad(*p4d))) {
-			if (!create)
-				continue;
-			p4d_clear_bad(p4d);
-		}
-		err = apply_to_pud_range(mm, p4d, addr, next,
-					 fn, data, create, mask);
-		if (err)
-			break;
-	} while (p4d++, addr = next, addr != end);
-
-	return err;
+	return PTW_DESCEND;
 }
+
+static int apply_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+			       unsigned long end, pud_t **pudp, void *data)
+{
+	struct apply_ptw_ctx *ctx = data;
+
+	if (ctx->create) {
+		*pudp = pud_alloc_track(ctx->mm, p4d, addr, &ctx->mask);
+		if (!*pudp)
+			return -ENOMEM;
+	}
+	return PTW_DESCEND;
+}
+
+static int apply_ptw_pud_step(pud_t *pud, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct apply_ptw_ctx *ctx = data;
+
+	if (pud_none(*pud) && !ctx->create)
+		return PTW_CONTINUE;
+	if (WARN_ON_ONCE(pud_leaf(*pud)))
+		return -EINVAL;
+	if (!pud_none(*pud) && WARN_ON_ONCE(pud_bad(*pud))) {
+		if (!ctx->create)
+			return PTW_CONTINUE;
+		pud_clear_bad(pud);
+	}
+	return PTW_DESCEND;
+}
+
+static int apply_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+			       unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct apply_ptw_ctx *ctx = data;
+
+	WARN_ON_ONCE(pud_leaf(*pud));
+	if (ctx->create) {
+		*pmdp = pmd_alloc_track(ctx->mm, pud, addr, &ctx->mask);
+		if (!*pmdp)
+			return -ENOMEM;
+	}
+	return PTW_DESCEND;
+}
+
+static int apply_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct apply_ptw_ctx *ctx = data;
+
+	if (pmd_none(*pmd) && !ctx->create)
+		return PTW_CONTINUE;
+	if (WARN_ON_ONCE(pmd_leaf(*pmd)))
+		return -EINVAL;
+	if (!pmd_none(*pmd) && WARN_ON_ONCE(pmd_bad(*pmd))) {
+		if (!ctx->create)
+			return PTW_CONTINUE;
+		pmd_clear_bad(pmd);
+	}
+	return PTW_DESCEND;
+}
+
+static int apply_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+			       unsigned long next, void *data)
+{
+	struct apply_ptw_ctx *ctx = data;
+	int err;
+
+	err = apply_to_pte_range(ctx->mm, pmd, *addr, next, ctx->fn,
+				 ctx->data, ctx->create, &ctx->mask);
+	return ptw_encode_ret(err);
+}
+
+static const struct ptw_ops apply_ptw_ops = {
+	.pgd_step	= apply_ptw_pgd_step,
+	.p4d_enter	= apply_ptw_p4d_enter,
+	.p4d_step	= apply_ptw_p4d_step,
+	.pud_enter	= apply_ptw_pud_enter,
+	.pud_step	= apply_ptw_pud_step,
+	.pmd_enter	= apply_ptw_pmd_enter,
+	.pmd_step	= apply_ptw_pmd_step,
+	.pte_range	= apply_ptw_pte_range,
+};
 
 static int __apply_to_page_range(struct mm_struct *mm, unsigned long addr,
 				 unsigned long size, pte_fn_t fn,
 				 void *data, bool create)
 {
-	pgd_t *pgd;
-	unsigned long start = addr, next;
 	unsigned long end = addr + size;
-	pgtbl_mod_mask mask = 0;
-	int err = 0;
+	struct apply_ptw_ctx ctx = {
+		.mm	= mm,
+		.fn	= fn,
+		.data	= data,
+		.create	= create,
+	};
+	int err;
 
 	if (WARN_ON(addr >= end))
 		return -EINVAL;
 
-	pgd = pgd_offset(mm, addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none(*pgd) && !create)
-			continue;
-		if (WARN_ON_ONCE(pgd_leaf(*pgd))) {
-			err = -EINVAL;
-			break;
-		}
-		if (!pgd_none(*pgd) && WARN_ON_ONCE(pgd_bad(*pgd))) {
-			if (!create)
-				continue;
-			pgd_clear_bad(pgd);
-		}
-		err = apply_to_p4d_range(mm, pgd, addr, next,
-					 fn, data, create, &mask);
-		if (err)
-			break;
-	} while (pgd++, addr = next, addr != end);
+	err = ptw_range(pgd_offset(mm, addr), addr, end, &apply_ptw_ops, &ctx);
 
-	if (mask & ARCH_PAGE_TABLE_SYNC_MASK)
-		arch_sync_kernel_mappings(start, start + size);
+	if (ctx.mask & ARCH_PAGE_TABLE_SYNC_MASK)
+		arch_sync_kernel_mappings(addr, end);
 
 	return err;
 }

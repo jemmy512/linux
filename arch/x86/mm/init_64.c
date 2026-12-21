@@ -32,6 +32,7 @@
 #include <linux/memremap.h>
 #include <linux/nmi.h>
 #include <linux/gfp.h>
+#include <linux/pagewalk.h>
 #include <linux/kcore.h>
 
 #include <asm/processor.h>
@@ -1119,138 +1120,159 @@ remove_pte_table(pte_t *pte_start, unsigned long addr, unsigned long end,
 		update_page_count(PG_LEVEL_4K, -pages);
 }
 
-static void __meminit
-remove_pmd_table(pmd_t *pmd_start, unsigned long addr, unsigned long end,
-		 bool direct, struct vmem_altmap *altmap)
+struct rm_pgt_ptw_ctx {
+	struct vmem_altmap *altmap;
+	bool direct;
+	unsigned long pud_pages;
+	unsigned long pmd_pages;
+};
+
+static int __meminit rm_pgt_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+					 unsigned long next, void *data)
 {
-	unsigned long next, pages = 0;
+	if (!pgd_present(*pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static int __meminit rm_pgt_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+					 unsigned long next, void *data)
+{
+	if (!p4d_present(*p4d))
+		return PTW_CONTINUE;
+	BUILD_BUG_ON(p4d_leaf(*p4d));
+	return PTW_DESCEND;
+}
+
+static int __meminit rm_pgt_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+					  unsigned long end, pud_t **pudp,
+					  void *data)
+{
+	struct rm_pgt_ptw_ctx *ctx = data;
+
+	ctx->pud_pages = 0;
+	return PTW_DESCEND;
+}
+
+static int __meminit rm_pgt_ptw_pud_step(pud_t *pud, unsigned long addr,
+					 unsigned long next, void *data)
+{
+	struct rm_pgt_ptw_ctx *ctx = data;
+
+	if (!pud_present(*pud))
+		return PTW_CONTINUE;
+
+	if (pud_leaf(*pud) &&
+	    IS_ALIGNED(addr, PUD_SIZE) &&
+	    IS_ALIGNED(next, PUD_SIZE)) {
+		spin_lock(&init_mm.page_table_lock);
+		pud_clear(pud);
+		spin_unlock(&init_mm.page_table_lock);
+		ctx->pud_pages++;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void __meminit rm_pgt_ptw_pud_exit(p4d_t *p4d, unsigned long start,
+					  unsigned long end, void *data)
+{
+	struct rm_pgt_ptw_ctx *ctx = data;
+	pud_t *pud_base = pud_offset(p4d, 0);
+
+	if (ctx->direct)
+		update_page_count(PG_LEVEL_1G, -ctx->pud_pages);
+
+	/*
+	 * For 4-level page tables we do not want to free PUDs, but in the
+	 * 5-level case we should free them. This code will have to change
+	 * to adapt for boot-time switching between 4 and 5 level page tables.
+	 */
+	if (pgtable_l5_enabled())
+		free_pud_table(pud_base, p4d);
+}
+
+static int __meminit rm_pgt_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+					  unsigned long end, pmd_t **pmdp,
+					  void *data)
+{
+	struct rm_pgt_ptw_ctx *ctx = data;
+
+	ctx->pmd_pages = 0;
+	return PTW_DESCEND;
+}
+
+static int __meminit rm_pgt_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+					 unsigned long next, void *data)
+{
+	struct rm_pgt_ptw_ctx *ctx = data;
 	pte_t *pte_base;
-	pmd_t *pmd;
 
-	pmd = pmd_start + pmd_index(addr);
-	for (; addr < end; addr = next, pmd++) {
-		next = pmd_addr_end(addr, end);
+	if (!pmd_present(*pmd))
+		return PTW_CONTINUE;
 
-		if (!pmd_present(*pmd))
-			continue;
+	if (pmd_leaf(*pmd)) {
+		if (IS_ALIGNED(addr, PMD_SIZE) &&
+		    IS_ALIGNED(next, PMD_SIZE)) {
+			if (!ctx->direct)
+				free_vmemmap_pages(pmd_page(*pmd),
+						   PMD_ORDER, ctx->altmap);
 
-		if (pmd_leaf(*pmd)) {
-			if (IS_ALIGNED(addr, PMD_SIZE) &&
-			    IS_ALIGNED(next, PMD_SIZE)) {
-				if (!direct)
-					free_vmemmap_pages(pmd_page(*pmd),
-							   PMD_ORDER, altmap);
-
-				spin_lock(&init_mm.page_table_lock);
-				pmd_clear(pmd);
-				spin_unlock(&init_mm.page_table_lock);
-				pages++;
-			} else if (vmemmap_pmd_is_unused(addr, next)) {
-				free_vmemmap_pages(pmd_page(*pmd), PMD_ORDER,
-						   altmap);
-				spin_lock(&init_mm.page_table_lock);
-				pmd_clear(pmd);
-				spin_unlock(&init_mm.page_table_lock);
-			}
-			continue;
-		}
-
-		pte_base = (pte_t *)pmd_page_vaddr(*pmd);
-		remove_pte_table(pte_base, addr, next, direct);
-		free_pte_table(pte_base, pmd);
-	}
-
-	/* Call free_pmd_table() in remove_pud_table(). */
-	if (direct)
-		update_page_count(PG_LEVEL_2M, -pages);
-}
-
-static void __meminit
-remove_pud_table(pud_t *pud_start, unsigned long addr, unsigned long end,
-		 struct vmem_altmap *altmap, bool direct)
-{
-	unsigned long next, pages = 0;
-	pmd_t *pmd_base;
-	pud_t *pud;
-
-	pud = pud_start + pud_index(addr);
-	for (; addr < end; addr = next, pud++) {
-		next = pud_addr_end(addr, end);
-
-		if (!pud_present(*pud))
-			continue;
-
-		if (pud_leaf(*pud) &&
-		    IS_ALIGNED(addr, PUD_SIZE) &&
-		    IS_ALIGNED(next, PUD_SIZE)) {
 			spin_lock(&init_mm.page_table_lock);
-			pud_clear(pud);
+			pmd_clear(pmd);
 			spin_unlock(&init_mm.page_table_lock);
-			pages++;
-			continue;
+			ctx->pmd_pages++;
+		} else if (vmemmap_pmd_is_unused(addr, next)) {
+			free_vmemmap_pages(pmd_page(*pmd), PMD_ORDER,
+					   ctx->altmap);
+			spin_lock(&init_mm.page_table_lock);
+			pmd_clear(pmd);
+			spin_unlock(&init_mm.page_table_lock);
 		}
-
-		pmd_base = pmd_offset(pud, 0);
-		remove_pmd_table(pmd_base, addr, next, direct, altmap);
-		free_pmd_table(pmd_base, pud);
+		return PTW_CONTINUE;
 	}
 
-	if (direct)
-		update_page_count(PG_LEVEL_1G, -pages);
+	pte_base = (pte_t *)pmd_page_vaddr(*pmd);
+	remove_pte_table(pte_base, addr, next, ctx->direct);
+	free_pte_table(pte_base, pmd);
+	return PTW_DESCEND;
 }
 
-static void __meminit
-remove_p4d_table(p4d_t *p4d_start, unsigned long addr, unsigned long end,
-		 struct vmem_altmap *altmap, bool direct)
+static void __meminit rm_pgt_ptw_pmd_exit(pud_t *pud, unsigned long start,
+					  unsigned long end, void *data)
 {
-	unsigned long next, pages = 0;
-	pud_t *pud_base;
-	p4d_t *p4d;
+	struct rm_pgt_ptw_ctx *ctx = data;
+	pmd_t *pmd_base = pmd_offset(pud, 0);
 
-	p4d = p4d_start + p4d_index(addr);
-	for (; addr < end; addr = next, p4d++) {
-		next = p4d_addr_end(addr, end);
-
-		if (!p4d_present(*p4d))
-			continue;
-
-		BUILD_BUG_ON(p4d_leaf(*p4d));
-
-		pud_base = pud_offset(p4d, 0);
-		remove_pud_table(pud_base, addr, next, altmap, direct);
-		/*
-		 * For 4-level page tables we do not want to free PUDs, but in the
-		 * 5-level case we should free them. This code will have to change
-		 * to adapt for boot-time switching between 4 and 5 level page tables.
-		 */
-		if (pgtable_l5_enabled())
-			free_pud_table(pud_base, p4d);
-	}
-
-	if (direct)
-		update_page_count(PG_LEVEL_512G, -pages);
+	if (ctx->direct)
+		update_page_count(PG_LEVEL_2M, -ctx->pmd_pages);
+	free_pmd_table(pmd_base, pud);
 }
+
+static const struct ptw_ops rm_pgt_ptw_ops = {
+	.pgd_step	= rm_pgt_ptw_pgd_step,
+	.p4d_step	= rm_pgt_ptw_p4d_step,
+	.pud_enter	= rm_pgt_ptw_pud_enter,
+	.pud_step	= rm_pgt_ptw_pud_step,
+	.pud_exit	= rm_pgt_ptw_pud_exit,
+	.pmd_enter	= rm_pgt_ptw_pmd_enter,
+	.pmd_step	= rm_pgt_ptw_pmd_step,
+	.pmd_exit	= rm_pgt_ptw_pmd_exit,
+};
 
 /* start and end are both virtual address. */
 static void __meminit
 remove_pagetable(unsigned long start, unsigned long end, bool direct,
 		struct vmem_altmap *altmap)
 {
-	unsigned long next;
-	unsigned long addr;
-	pgd_t *pgd;
-	p4d_t *p4d;
+	struct rm_pgt_ptw_ctx ctx = {
+		.altmap	= altmap,
+		.direct	= direct,
+	};
 
-	for (addr = start; addr < end; addr = next) {
-		next = pgd_addr_end(addr, end);
-
-		pgd = pgd_offset_k(addr);
-		if (!pgd_present(*pgd))
-			continue;
-
-		p4d = p4d_offset(pgd, 0);
-		remove_p4d_table(p4d, addr, next, altmap, direct);
-	}
+	if (start < end)
+		ptw_range(pgd_offset_k(start), start, end,
+			  &rm_pgt_ptw_ops, &ctx);
 
 	flush_tlb_all();
 }

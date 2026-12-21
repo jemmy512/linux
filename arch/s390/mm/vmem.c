@@ -12,6 +12,7 @@
 #include <linux/list.h>
 #include <linux/hugetlb.h>
 #include <linux/slab.h>
+#include <linux/pagewalk.h>
 #include <linux/sort.h>
 #include <asm/page-states.h>
 #include <asm/abs_lowcore.h>
@@ -237,88 +238,6 @@ static void try_free_pte_table(pmd_t *pmd, unsigned long start)
 	pmd_clear(pmd);
 }
 
-/* __ref: we'll only call vmemmap_alloc_block() via vmemmap_populate() */
-static int __ref modify_pmd_table(pud_t *pud, unsigned long addr,
-				  unsigned long end, bool add, bool direct,
-				  struct vmem_altmap *altmap)
-{
-	unsigned long next, prot, pages = 0;
-	int ret = -ENOMEM;
-	pmd_t entry;
-	pmd_t *pmd;
-	pte_t *pte;
-
-	prot = pgprot_val(SEGMENT_KERNEL);
-	pmd = pmd_offset(pud, addr);
-	for (; addr < end; addr = next, pmd++) {
-		next = pmd_addr_end(addr, end);
-		entry = pmdp_get(pmd);
-		if (!add) {
-			if (pmd_none(entry))
-				continue;
-			if (pmd_leaf(entry)) {
-				if (IS_ALIGNED(addr, PMD_SIZE) &&
-				    IS_ALIGNED(next, PMD_SIZE)) {
-					if (!direct)
-						vmem_free_pages(pmd_deref(entry), get_order(PMD_SIZE), altmap);
-					pmd_clear(pmd);
-					pages++;
-				} else if (!direct && vmemmap_unuse_sub_pmd(addr, next)) {
-					vmem_free_pages(pmd_deref(entry), get_order(PMD_SIZE), altmap);
-					pmd_clear(pmd);
-				}
-				continue;
-			}
-		} else if (pmd_none(entry)) {
-			if (IS_ALIGNED(addr, PMD_SIZE) &&
-			    IS_ALIGNED(next, PMD_SIZE) &&
-			    cpu_has_edat1() && direct &&
-			    !debug_pagealloc_enabled()) {
-				set_pmd(pmd, __pmd(__pa(addr) | prot));
-				pages++;
-				continue;
-			} else if (!direct && cpu_has_edat1()) {
-				void *new_page;
-
-				/*
-				 * Use 1MB frames for vmemmap if available. We
-				 * always use large frames even if they are only
-				 * partially used. Otherwise we would have also
-				 * page tables since vmemmap_populate gets
-				 * called for each section separately.
-				 */
-				new_page = vmemmap_alloc_block_buf(PMD_SIZE, NUMA_NO_NODE, altmap);
-				if (new_page) {
-					set_pmd(pmd, __pmd(__pa(new_page) | prot));
-					if (!IS_ALIGNED(addr, PMD_SIZE) ||
-					    !IS_ALIGNED(next, PMD_SIZE)) {
-						vmemmap_use_new_sub_pmd(addr, next);
-					}
-					continue;
-				}
-			}
-			pte = vmem_pte_alloc();
-			if (!pte)
-				goto out;
-			pmd_populate(&init_mm, pmd, pte);
-		} else if (pmd_leaf(entry)) {
-			if (!direct)
-				vmemmap_use_sub_pmd(addr, next);
-			continue;
-		}
-		ret = modify_pte_table(pmd, addr, next, add, direct, altmap);
-		if (ret)
-			goto out;
-		if (!add)
-			try_free_pte_table(pmd, addr & PMD_MASK);
-	}
-	ret = 0;
-out:
-	if (direct)
-		update_page_count(PG_DIRECT_MAP_1M, add ? pages : -pages);
-	return ret;
-}
-
 static void try_free_pmd_table(pud_t *pud, unsigned long start)
 {
 	pmd_t *pmd;
@@ -330,63 +249,6 @@ static void try_free_pmd_table(pud_t *pud, unsigned long start)
 			return;
 	vmem_crst_free((unsigned long *)pud_deref(pudp_get(pud)));
 	pud_clear(pud);
-}
-
-static int modify_pud_table(p4d_t *p4d, unsigned long addr, unsigned long end,
-			    bool add, bool direct, struct vmem_altmap *altmap)
-{
-	unsigned long next, prot, pages = 0;
-	int ret = -ENOMEM;
-	pud_t *pud, entry;
-	pmd_t *pmd;
-
-	prot = pgprot_val(REGION3_KERNEL);
-	pud = pud_offset(p4d, addr);
-	for (; addr < end; addr = next, pud++) {
-		next = pud_addr_end(addr, end);
-		entry = pudp_get(pud);
-		if (!add) {
-			if (pud_none(entry))
-				continue;
-			if (pud_leaf(entry)) {
-				if (IS_ALIGNED(addr, PUD_SIZE) &&
-				    IS_ALIGNED(next, PUD_SIZE)) {
-					if (!direct)
-						vmem_free_pages(pud_deref(entry), get_order(PUD_SIZE), altmap);
-					pud_clear(pud);
-					pages++;
-					continue;
-				} else {
-					split_pud_page(pud, addr & PUD_MASK);
-				}
-			}
-		} else if (pud_none(entry)) {
-			if (IS_ALIGNED(addr, PUD_SIZE) &&
-			    IS_ALIGNED(next, PUD_SIZE) &&
-			    cpu_has_edat2() && direct &&
-			    !debug_pagealloc_enabled()) {
-				set_pud(pud, __pud(__pa(addr) | prot));
-				pages++;
-				continue;
-			}
-			pmd = vmem_crst_alloc(_SEGMENT_ENTRY_EMPTY);
-			if (!pmd)
-				goto out;
-			pud_populate(&init_mm, pud, pmd);
-		} else if (pud_leaf(entry)) {
-			continue;
-		}
-		ret = modify_pmd_table(pud, addr, next, add, direct, altmap);
-		if (ret)
-			goto out;
-		if (!add)
-			try_free_pmd_table(pud, addr & PUD_MASK);
-	}
-	ret = 0;
-out:
-	if (direct)
-		update_page_count(PG_DIRECT_MAP_2G, add ? pages : -pages);
-	return ret;
 }
 
 static void try_free_pud_table(p4d_t *p4d, unsigned long start)
@@ -403,38 +265,6 @@ static void try_free_pud_table(p4d_t *p4d, unsigned long start)
 	p4d_clear(p4d);
 }
 
-static int modify_p4d_table(pgd_t *pgd, unsigned long addr, unsigned long end,
-			    bool add, bool direct, struct vmem_altmap *altmap)
-{
-	unsigned long next;
-	int ret = -ENOMEM;
-	p4d_t *p4d, entry;
-	pud_t *pud;
-
-	p4d = p4d_offset(pgd, addr);
-	for (; addr < end; addr = next, p4d++) {
-		next = p4d_addr_end(addr, end);
-		entry = p4dp_get(p4d);
-		if (!add) {
-			if (p4d_none(entry))
-				continue;
-		} else if (p4d_none(entry)) {
-			pud = vmem_crst_alloc(_REGION3_ENTRY_EMPTY);
-			if (!pud)
-				goto out;
-			p4d_populate(&init_mm, p4d, pud);
-		}
-		ret = modify_pud_table(p4d, addr, next, add, direct, altmap);
-		if (ret)
-			goto out;
-		if (!add)
-			try_free_pud_table(p4d, addr & P4D_MASK);
-	}
-	ret = 0;
-out:
-	return ret;
-}
-
 static void try_free_p4d_table(pgd_t *pgd, unsigned long start)
 {
 	p4d_t *p4d;
@@ -449,13 +279,246 @@ static void try_free_p4d_table(pgd_t *pgd, unsigned long start)
 	pgd_clear(pgd);
 }
 
+struct s390_vmem_ptw_ctx {
+	bool add;
+	bool direct;
+	struct vmem_altmap *altmap;
+	unsigned long pud_pages;
+	unsigned long pmd_pages;
+};
+
+static int s390_vmem_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+	pgd_t entry = pgdp_get(pgd);
+	p4d_t *p4d;
+
+	if (!ctx->add) {
+		if (pgd_none(entry))
+			return PTW_CONTINUE;
+	} else if (pgd_none(entry)) {
+		p4d = vmem_crst_alloc(_REGION2_ENTRY_EMPTY);
+		if (!p4d)
+			return -ENOMEM;
+		pgd_populate(&init_mm, pgd, p4d);
+	}
+	return PTW_DESCEND;
+}
+
+static void s390_vmem_ptw_p4d_exit(pgd_t *pgd, unsigned long start,
+				   unsigned long end, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+
+	if (!ctx->add)
+		try_free_p4d_table(pgd, start & PGDIR_MASK);
+}
+
+static int s390_vmem_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+	p4d_t entry = p4dp_get(p4d);
+	pud_t *pud;
+
+	if (!ctx->add) {
+		if (p4d_none(entry))
+			return PTW_CONTINUE;
+	} else if (p4d_none(entry)) {
+		pud = vmem_crst_alloc(_REGION3_ENTRY_EMPTY);
+		if (!pud)
+			return -ENOMEM;
+		p4d_populate(&init_mm, p4d, pud);
+	}
+	return PTW_DESCEND;
+}
+
+static int s390_vmem_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+				   unsigned long end, pud_t **pudp, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+
+	ctx->pud_pages = 0;
+	return PTW_DESCEND;
+}
+
+static int s390_vmem_ptw_pud_step(pud_t *pud, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+	unsigned long prot = pgprot_val(REGION3_KERNEL);
+	pud_t entry = pudp_get(pud);
+	pmd_t *pmd;
+
+	if (!ctx->add) {
+		if (pud_none(entry))
+			return PTW_CONTINUE;
+		if (pud_leaf(entry)) {
+			if (IS_ALIGNED(addr, PUD_SIZE) &&
+			    IS_ALIGNED(next, PUD_SIZE)) {
+				if (!ctx->direct)
+					vmem_free_pages(pud_deref(entry),
+							get_order(PUD_SIZE),
+							ctx->altmap);
+				pud_clear(pud);
+				ctx->pud_pages++;
+				return PTW_CONTINUE;
+			}
+			split_pud_page(pud, addr & PUD_MASK);
+		}
+	} else if (pud_none(entry)) {
+		if (IS_ALIGNED(addr, PUD_SIZE) &&
+		    IS_ALIGNED(next, PUD_SIZE) &&
+		    cpu_has_edat2() && ctx->direct &&
+		    !debug_pagealloc_enabled()) {
+			set_pud(pud, __pud(__pa(addr) | prot));
+			ctx->pud_pages++;
+			return PTW_CONTINUE;
+		}
+		pmd = vmem_crst_alloc(_SEGMENT_ENTRY_EMPTY);
+		if (!pmd)
+			return -ENOMEM;
+		pud_populate(&init_mm, pud, pmd);
+	} else if (pud_leaf(entry)) {
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void s390_vmem_ptw_pud_exit(p4d_t *p4d, unsigned long start,
+				   unsigned long end, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+
+	if (ctx->direct)
+		update_page_count(PG_DIRECT_MAP_2G,
+				  ctx->add ? ctx->pud_pages : -ctx->pud_pages);
+	if (!ctx->add)
+		try_free_pud_table(p4d, start & P4D_MASK);
+}
+
+static int s390_vmem_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+				   unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+
+	ctx->pmd_pages = 0;
+	return PTW_DESCEND;
+}
+
+/* __ref: we'll only call vmemmap_alloc_block() via vmemmap_populate() */
+static int __ref s390_vmem_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+					unsigned long next, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+	unsigned long prot = pgprot_val(SEGMENT_KERNEL);
+	pmd_t entry = pmdp_get(pmd);
+	pte_t *pte;
+	int ret;
+
+	if (!ctx->add) {
+		if (pmd_none(entry))
+			return PTW_CONTINUE;
+		if (pmd_leaf(entry)) {
+			if (IS_ALIGNED(addr, PMD_SIZE) &&
+			    IS_ALIGNED(next, PMD_SIZE)) {
+				if (!ctx->direct)
+					vmem_free_pages(pmd_deref(entry),
+							get_order(PMD_SIZE),
+							ctx->altmap);
+				pmd_clear(pmd);
+				ctx->pmd_pages++;
+			} else if (!ctx->direct &&
+				   vmemmap_unuse_sub_pmd(addr, next)) {
+				vmem_free_pages(pmd_deref(entry),
+						get_order(PMD_SIZE),
+						ctx->altmap);
+				pmd_clear(pmd);
+			}
+			return PTW_CONTINUE;
+		}
+	} else if (pmd_none(entry)) {
+		if (IS_ALIGNED(addr, PMD_SIZE) &&
+		    IS_ALIGNED(next, PMD_SIZE) &&
+		    cpu_has_edat1() && ctx->direct &&
+		    !debug_pagealloc_enabled()) {
+			set_pmd(pmd, __pmd(__pa(addr) | prot));
+			ctx->pmd_pages++;
+			return PTW_CONTINUE;
+		} else if (!ctx->direct && cpu_has_edat1()) {
+			void *new_page;
+
+			/*
+			 * Use 1MB frames for vmemmap if available. We
+			 * always use large frames even if they are only
+			 * partially used. Otherwise we would have also
+			 * page tables since vmemmap_populate gets
+			 * called for each section separately.
+			 */
+			new_page = vmemmap_alloc_block_buf(PMD_SIZE,
+							   NUMA_NO_NODE,
+							   ctx->altmap);
+			if (new_page) {
+				set_pmd(pmd, __pmd(__pa(new_page) | prot));
+				if (!IS_ALIGNED(addr, PMD_SIZE) ||
+				    !IS_ALIGNED(next, PMD_SIZE))
+					vmemmap_use_new_sub_pmd(addr, next);
+				return PTW_CONTINUE;
+			}
+		}
+		pte = vmem_pte_alloc();
+		if (!pte)
+			return -ENOMEM;
+		pmd_populate(&init_mm, pmd, pte);
+	} else if (pmd_leaf(entry)) {
+		if (!ctx->direct)
+			vmemmap_use_sub_pmd(addr, next);
+		return PTW_CONTINUE;
+	}
+
+	ret = modify_pte_table(pmd, addr, next, ctx->add, ctx->direct,
+			       ctx->altmap);
+	if (ret)
+		return ret;
+	if (!ctx->add)
+		try_free_pte_table(pmd, addr & PMD_MASK);
+	return PTW_DESCEND;
+}
+
+static void s390_vmem_ptw_pmd_exit(pud_t *pud, unsigned long start,
+				   unsigned long end, void *data)
+{
+	struct s390_vmem_ptw_ctx *ctx = data;
+
+	if (ctx->direct)
+		update_page_count(PG_DIRECT_MAP_1M,
+				  ctx->add ? ctx->pmd_pages : -ctx->pmd_pages);
+	if (!ctx->add)
+		try_free_pmd_table(pud, start & PUD_MASK);
+}
+
+static const struct ptw_ops s390_vmem_ptw_ops = {
+	.pgd_step	= s390_vmem_ptw_pgd_step,
+	.p4d_step	= s390_vmem_ptw_p4d_step,
+	.p4d_exit	= s390_vmem_ptw_p4d_exit,
+	.pud_enter	= s390_vmem_ptw_pud_enter,
+	.pud_step	= s390_vmem_ptw_pud_step,
+	.pud_exit	= s390_vmem_ptw_pud_exit,
+	.pmd_enter	= s390_vmem_ptw_pmd_enter,
+	.pmd_step	= s390_vmem_ptw_pmd_step,
+	.pmd_exit	= s390_vmem_ptw_pmd_exit,
+};
+
 static int modify_pagetable(unsigned long start, unsigned long end, bool add,
 			    bool direct, struct vmem_altmap *altmap)
 {
-	unsigned long addr, next;
-	int ret = -ENOMEM;
-	pgd_t *pgd, entry;
-	p4d_t *p4d;
+	struct s390_vmem_ptw_ctx ctx = {
+		.add	= add,
+		.direct	= direct,
+		.altmap	= altmap,
+	};
+	int ret = 0;
 
 	if (WARN_ON_ONCE(!PAGE_ALIGNED(start | end)))
 		return -EINVAL;
@@ -468,28 +531,9 @@ static int modify_pagetable(unsigned long start, unsigned long end, bool add,
 	if (WARN_ON_ONCE(end > __abs_lowcore))
 		return -EINVAL;
 #endif
-	for (addr = start; addr < end; addr = next) {
-		next = pgd_addr_end(addr, end);
-		pgd = pgd_offset_k(addr);
-		entry = pgdp_get(pgd);
-
-		if (!add) {
-			if (pgd_none(entry))
-				continue;
-		} else if (pgd_none(entry)) {
-			p4d = vmem_crst_alloc(_REGION2_ENTRY_EMPTY);
-			if (!p4d)
-				goto out;
-			pgd_populate(&init_mm, pgd, p4d);
-		}
-		ret = modify_p4d_table(pgd, addr, next, add, direct, altmap);
-		if (ret)
-			goto out;
-		if (!add)
-			try_free_p4d_table(pgd, addr & PGDIR_MASK);
-	}
-	ret = 0;
-out:
+	if (start < end)
+		ret = ptw_range(pgd_offset_k(start), start, end,
+				&s390_vmem_ptw_ops, &ctx);
 	if (!add)
 		flush_tlb_kernel_range(start, end);
 	return ret;

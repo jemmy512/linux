@@ -5,6 +5,7 @@
 
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/pagewalk.h>
 #include <linux/sched/signal.h>
 
 #include <asm/tlbflush.h>
@@ -81,86 +82,97 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 	return ret;
 }
 
-static inline int update_pmd_range(pud_t *pud, unsigned long addr,
-				   unsigned long end,
-				   struct vm_ops *ops)
+static int um_tlb_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	pmd_t *pmd;
-	unsigned long next;
-	int ret = 0;
+	struct vm_ops *ops = data;
+	int ret;
 
-	pmd = pmd_offset(pud, addr);
-	do {
-		next = pmd_addr_end(addr, end);
-		if (!pmd_present(*pmd)) {
-			if (pmd_needsync(*pmd)) {
-				ret = ops->unmap(ops->mm_idp, addr,
-						 next - addr);
-				pmd_mkuptodate(*pmd);
-			}
+	if (!pgd_present(*pgd)) {
+		if (pgd_needsync(*pgd)) {
+			ret = ops->unmap(ops->mm_idp, addr, next - addr);
+			pgd_mkuptodate(*pgd);
+			if (ret)
+				return ptw_encode_ret(ret);
 		}
-		else ret = update_pte_range(pmd, addr, next, ops);
-	} while (pmd++, addr = next, ((addr < end) && !ret));
-	return ret;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
 }
 
-static inline int update_pud_range(p4d_t *p4d, unsigned long addr,
-				   unsigned long end,
-				   struct vm_ops *ops)
+static int um_tlb_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	pud_t *pud;
-	unsigned long next;
-	int ret = 0;
+	struct vm_ops *ops = data;
+	int ret;
 
-	pud = pud_offset(p4d, addr);
-	do {
-		next = pud_addr_end(addr, end);
-		if (!pud_present(*pud)) {
-			if (pud_needsync(*pud)) {
-				ret = ops->unmap(ops->mm_idp, addr,
-						 next - addr);
-				pud_mkuptodate(*pud);
-			}
+	if (!p4d_present(*p4d)) {
+		if (p4d_needsync(*p4d)) {
+			ret = ops->unmap(ops->mm_idp, addr, next - addr);
+			p4d_mkuptodate(*p4d);
+			if (ret)
+				return ptw_encode_ret(ret);
 		}
-		else ret = update_pmd_range(pud, addr, next, ops);
-	} while (pud++, addr = next, ((addr < end) && !ret));
-	return ret;
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
 }
 
-static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
-				   unsigned long end,
-				   struct vm_ops *ops)
+static int um_tlb_ptw_pud_step(pud_t *pud, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
-	int ret = 0;
+	struct vm_ops *ops = data;
+	int ret;
 
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (!p4d_present(*p4d)) {
-			if (p4d_needsync(*p4d)) {
-				ret = ops->unmap(ops->mm_idp, addr,
-						 next - addr);
-				p4d_mkuptodate(*p4d);
-			}
-		} else
-			ret = update_pud_range(p4d, addr, next, ops);
-	} while (p4d++, addr = next, ((addr < end) && !ret));
-	return ret;
+	if (!pud_present(*pud)) {
+		if (pud_needsync(*pud)) {
+			ret = ops->unmap(ops->mm_idp, addr, next - addr);
+			pud_mkuptodate(*pud);
+			if (ret)
+				return ptw_encode_ret(ret);
+		}
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
 }
+
+static int um_tlb_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct vm_ops *ops = data;
+	int ret;
+
+	if (!pmd_present(*pmd)) {
+		if (pmd_needsync(*pmd)) {
+			ret = ops->unmap(ops->mm_idp, addr, next - addr);
+			pmd_mkuptodate(*pmd);
+			if (ret)
+				return ptw_encode_ret(ret);
+		}
+		return PTW_CONTINUE;
+	}
+	ret = update_pte_range(pmd, addr, next, ops);
+	return ptw_encode_ret(ret);
+}
+
+static const struct ptw_ops um_tlb_ptw_ops = {
+	.pgd_step	= um_tlb_ptw_pgd_step,
+	.p4d_step	= um_tlb_ptw_p4d_step,
+	.pud_step	= um_tlb_ptw_pud_step,
+	.pmd_step	= um_tlb_ptw_pmd_step,
+};
 
 int um_tlb_sync(struct mm_struct *mm)
 {
-	pgd_t *pgd;
 	struct vm_ops ops;
-	unsigned long addr, next;
+	unsigned long addr, end;
 	int ret = 0;
 
 	guard(spinlock_irqsave)(&mm->page_table_lock);
 	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
 
-	if (mm->context.sync_tlb_range_to == 0)
+	end = mm->context.sync_tlb_range_to;
+	if (end == 0)
 		return 0;
 
 	ops.mm_idp = &mm->context.id;
@@ -173,19 +185,9 @@ int um_tlb_sync(struct mm_struct *mm)
 	}
 
 	addr = mm->context.sync_tlb_range_from;
-	pgd = pgd_offset(mm, addr);
-	do {
-		next = pgd_addr_end(addr, mm->context.sync_tlb_range_to);
-		if (!pgd_present(*pgd)) {
-			if (pgd_needsync(*pgd)) {
-				ret = ops.unmap(ops.mm_idp, addr,
-						next - addr);
-				pgd_mkuptodate(*pgd);
-			}
-		} else
-			ret = update_p4d_range(pgd, addr, next, &ops);
-	} while (pgd++, addr = next,
-		 ((addr < mm->context.sync_tlb_range_to) && !ret));
+	if (addr < end)
+		ret = ptw_range(pgd_offset(mm, addr), addr, end,
+				&um_tlb_ptw_ops, &ops);
 
 	if (ret == -ENOMEM)
 		report_enomem();

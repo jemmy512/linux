@@ -5,6 +5,7 @@
 #define pr_fmt(fmt) "kasan: " fmt
 #include <linux/kasan.h>
 #include <linux/memblock.h>
+#include <linux/pagewalk.h>
 #include <linux/sched/task.h>
 
 #include <asm/tlbflush.h>
@@ -184,55 +185,102 @@ static void __init kasan_pte_populate(pmd_t *pmdp, unsigned long addr,
 	} while (ptep++, addr = next, addr != end && __pte_none(early, ptep_get(ptep)));
 }
 
-static void __init kasan_pmd_populate(pud_t *pudp, unsigned long addr,
-				      unsigned long end, int node, bool early)
-{
-	unsigned long next;
-	pmd_t *pmdp = kasan_pmd_offset(pudp, addr, node, early);
+struct loongarch_kasan_ptw_ctx {
+	int node;
+	bool early;
+	bool p4d_first;
+	bool pud_first;
+	bool pmd_first;
+};
 
-	do {
-		next = pmd_addr_end(addr, end);
-		kasan_pte_populate(pmdp, addr, next, node, early);
-	} while (pmdp++, addr = next, addr != end && __pmd_none(early, pmdp_get(pmdp)));
+static int __init loongarch_kasan_ptw_p4d_enter(pgd_t *pgdp, unsigned long addr,
+						unsigned long end, p4d_t **p4dpp,
+						void *data)
+{
+	struct loongarch_kasan_ptw_ctx *ctx = data;
+
+	*p4dpp = kasan_p4d_offset(pgdp, addr, ctx->node, ctx->early);
+	ctx->p4d_first = true;
+	return PTW_DESCEND;
 }
 
-static void __init kasan_pud_populate(p4d_t *p4dp, unsigned long addr,
-					    unsigned long end, int node, bool early)
+static int __init loongarch_kasan_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+					       unsigned long next, void *data)
 {
-	unsigned long next;
-	pud_t *pudp = kasan_pud_offset(p4dp, addr, node, early);
+	struct loongarch_kasan_ptw_ctx *ctx = data;
 
-	do {
-		next = pud_addr_end(addr, end);
-		kasan_pmd_populate(pudp, addr, next, node, early);
-	} while (pudp++, addr = next, addr != end && __pud_none(early, READ_ONCE(*pudp)));
+	if (!ctx->p4d_first && !__p4d_none(ctx->early, READ_ONCE(*p4dp)))
+		return PTW_NEXT_TABLE;
+	ctx->p4d_first = false;
+	return PTW_DESCEND;
 }
 
-static void __init kasan_p4d_populate(pgd_t *pgdp, unsigned long addr,
-					    unsigned long end, int node, bool early)
+static int __init loongarch_kasan_ptw_pud_enter(p4d_t *p4dp, unsigned long addr,
+						unsigned long end, pud_t **pudpp,
+						void *data)
 {
-	unsigned long next;
-	p4d_t *p4dp = kasan_p4d_offset(pgdp, addr, node, early);
+	struct loongarch_kasan_ptw_ctx *ctx = data;
 
-	do {
-		next = p4d_addr_end(addr, end);
-		kasan_pud_populate(p4dp, addr, next, node, early);
-	} while (p4dp++, addr = next, addr != end && __p4d_none(early, READ_ONCE(*p4dp)));
+	*pudpp = kasan_pud_offset(p4dp, addr, ctx->node, ctx->early);
+	ctx->pud_first = true;
+	return PTW_DESCEND;
 }
+
+static int __init loongarch_kasan_ptw_pud_step(pud_t *pudp, unsigned long addr,
+					       unsigned long next, void *data)
+{
+	struct loongarch_kasan_ptw_ctx *ctx = data;
+
+	if (!ctx->pud_first && !__pud_none(ctx->early, READ_ONCE(*pudp)))
+		return PTW_NEXT_TABLE;
+	ctx->pud_first = false;
+	return PTW_DESCEND;
+}
+
+static int __init loongarch_kasan_ptw_pmd_enter(pud_t *pudp, unsigned long addr,
+						unsigned long end, pmd_t **pmdpp,
+						void *data)
+{
+	struct loongarch_kasan_ptw_ctx *ctx = data;
+
+	*pmdpp = kasan_pmd_offset(pudp, addr, ctx->node, ctx->early);
+	ctx->pmd_first = true;
+	return PTW_DESCEND;
+}
+
+static int __init loongarch_kasan_ptw_pmd_step(pmd_t *pmdp, unsigned long addr,
+					       unsigned long next, void *data)
+{
+	struct loongarch_kasan_ptw_ctx *ctx = data;
+
+	if (!ctx->pmd_first && !__pmd_none(ctx->early, pmdp_get(pmdp)))
+		return PTW_NEXT_TABLE;
+	ctx->pmd_first = false;
+	kasan_pte_populate(pmdp, addr, next, ctx->node, ctx->early);
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops loongarch_kasan_ptw_ops __initconst = {
+	.p4d_enter	= loongarch_kasan_ptw_p4d_enter,
+	.p4d_step	= loongarch_kasan_ptw_p4d_step,
+	.pud_enter	= loongarch_kasan_ptw_pud_enter,
+	.pud_step	= loongarch_kasan_ptw_pud_step,
+	.pmd_enter	= loongarch_kasan_ptw_pmd_enter,
+	.pmd_step	= loongarch_kasan_ptw_pmd_step,
+};
 
 static void __init kasan_pgd_populate(unsigned long addr, unsigned long end,
 				      int node, bool early)
 {
-	unsigned long next;
-	pgd_t *pgdp;
+	struct loongarch_kasan_ptw_ctx ctx = {
+		.node	= node,
+		.early	= early,
+	};
 
-	pgdp = pgd_offset_k(addr);
-
-	do {
-		next = pgd_addr_end(addr, end);
-		kasan_p4d_populate(pgdp, addr, next, node, early);
-	} while (pgdp++, addr = next, addr != end);
-
+	if (addr >= end)
+		return;
+	ptw_range(pgd_offset_k(addr), addr, end,
+		  &loongarch_kasan_ptw_ops, &ctx);
 }
 
 /* Set up full kasan mappings, ensuring that the mapped pages are zeroed */

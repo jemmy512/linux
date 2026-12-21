@@ -3,6 +3,7 @@
  * Helper routines for building identity mapping page tables. This is
  * included by both the compressed kernel and the regular kernel.
  */
+#include <linux/pagewalk.h>
 
 static void free_pte(struct x86_mapping_info *info, pmd_t *pmd)
 {
@@ -91,88 +92,137 @@ static void ident_pmd_init(struct x86_mapping_info *info, pmd_t *pmd_page,
 	}
 }
 
-static int ident_pud_init(struct x86_mapping_info *info, pud_t *pud_page,
-			  unsigned long addr, unsigned long end)
+struct ident_ptw_ctx {
+	struct x86_mapping_info *info;
+	p4d_t *new_p4d;
+	pud_t *new_pud;
+	bool error;
+};
+
+static int ident_ptw_p4d_enter(pgd_t *pgd, unsigned long addr,
+			       unsigned long end, p4d_t **p4dp, void *data)
 {
-	unsigned long next;
+	struct ident_ptw_ctx *ctx = data;
+	struct x86_mapping_info *info = ctx->info;
+	p4d_t *p4d_page;
 
-	for (; addr < end; addr = next) {
-		pud_t *pud = pud_page + pud_index(addr);
-		pmd_t *pmd;
-		bool use_gbpage;
-
-		next = pud_addr_end(addr, end);
-
-		/* if this is already a gbpage, this portion is already mapped */
-		if (pud_leaf(*pud))
-			continue;
-
-		/* Is using a gbpage allowed? */
-		use_gbpage = info->direct_gbpages;
-
-		/* Don't use gbpage if it maps more than the requested region. */
-		/* at the beginning: */
-		use_gbpage &= ((addr & ~PUD_MASK) == 0);
-		/* ... or at the end: */
-		use_gbpage &= ((next & ~PUD_MASK) == 0);
-
-		/* Never overwrite existing mappings */
-		use_gbpage &= !pud_present(*pud);
-
-		if (use_gbpage) {
-			pud_t pudval;
-
-			pudval = __pud((addr - info->offset) | info->page_flag);
-			set_pud(pud, pudval);
-			continue;
-		}
-
-		if (pud_present(*pud)) {
-			pmd = pmd_offset(pud, 0);
-			ident_pmd_init(info, pmd, addr, next);
-			continue;
-		}
-		pmd = (pmd_t *)info->alloc_pgt_page(info->context);
-		if (!pmd)
-			return -ENOMEM;
-		ident_pmd_init(info, pmd, addr, next);
-		set_pud(pud, __pud(__pa(pmd) | info->kernpg_flag));
+	if (pgd_present(*pgd)) {
+		ctx->new_p4d = NULL;
+		*p4dp = p4d_offset(pgd, addr);
+		return PTW_DESCEND;
 	}
 
-	return 0;
+	p4d_page = (p4d_t *)info->alloc_pgt_page(info->context);
+	if (!p4d_page) {
+		ctx->error = true;
+		return -ENOMEM;
+	}
+	ctx->new_p4d = p4d_page;
+	*p4dp = p4d_page + p4d_index(addr);
+	return PTW_DESCEND;
 }
 
-static int ident_p4d_init(struct x86_mapping_info *info, p4d_t *p4d_page,
-			  unsigned long addr, unsigned long end)
+static void ident_ptw_p4d_exit(pgd_t *pgd, unsigned long start,
+			       unsigned long end, void *data)
 {
-	unsigned long next;
-	int result;
+	struct ident_ptw_ctx *ctx = data;
+	struct x86_mapping_info *info = ctx->info;
+	p4d_t *p4d = ctx->new_p4d;
 
-	for (; addr < end; addr = next) {
-		p4d_t *p4d = p4d_page + p4d_index(addr);
-		pud_t *pud;
+	if (!p4d || ctx->error)
+		return;
+	if (pgtable_l5_enabled()) {
+		set_pgd(pgd, __pgd(__pa(p4d) | info->kernpg_flag |
+				   _PAGE_NOPTISHADOW));
+	} else {
+		/*
+		 * With p4d folded, pgd is equal to p4d.
+		 * The pgd entry has to point to the pud page table in this case.
+		 */
+		pud_t *pud = pud_offset(p4d, 0);
 
-		next = p4d_addr_end(addr, end);
-		if (p4d_present(*p4d)) {
-			pud = pud_offset(p4d, 0);
-			result = ident_pud_init(info, pud, addr, next);
-			if (result)
-				return result;
+		set_pgd(pgd, __pgd(__pa(pud) | info->kernpg_flag |
+				   _PAGE_NOPTISHADOW));
+	}
+}
 
-			continue;
-		}
-		pud = (pud_t *)info->alloc_pgt_page(info->context);
-		if (!pud)
-			return -ENOMEM;
+static int ident_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+			       unsigned long end, pud_t **pudp, void *data)
+{
+	struct ident_ptw_ctx *ctx = data;
+	struct x86_mapping_info *info = ctx->info;
+	pud_t *pud_page;
 
-		result = ident_pud_init(info, pud, addr, next);
-		if (result)
-			return result;
-
-		set_p4d(p4d, __p4d(__pa(pud) | info->kernpg_flag | _PAGE_NOPTISHADOW));
+	if (p4d_present(*p4d)) {
+		ctx->new_pud = NULL;
+		*pudp = pud_offset(p4d, addr);
+		return PTW_DESCEND;
 	}
 
-	return 0;
+	pud_page = (pud_t *)info->alloc_pgt_page(info->context);
+	if (!pud_page) {
+		ctx->error = true;
+		return -ENOMEM;
+	}
+	ctx->new_pud = pud_page;
+	*pudp = pud_page + pud_index(addr);
+	return PTW_DESCEND;
+}
+
+static int ident_ptw_pud_step(pud_t *pud, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct ident_ptw_ctx *ctx = data;
+	struct x86_mapping_info *info = ctx->info;
+	bool use_gbpage;
+	pmd_t *pmd;
+
+	/* if this is already a gbpage, this portion is already mapped */
+	if (pud_leaf(*pud))
+		return PTW_CONTINUE;
+
+	/* Is using a gbpage allowed? */
+	use_gbpage = info->direct_gbpages;
+
+	/* Don't use gbpage if it maps more than the requested region. */
+	/* at the beginning: */
+	use_gbpage &= ((addr & ~PUD_MASK) == 0);
+	/* ... or at the end: */
+	use_gbpage &= ((next & ~PUD_MASK) == 0);
+
+	/* Never overwrite existing mappings */
+	use_gbpage &= !pud_present(*pud);
+
+	if (use_gbpage) {
+		set_pud(pud, __pud((addr - info->offset) | info->page_flag));
+		return PTW_CONTINUE;
+	}
+
+	if (pud_present(*pud)) {
+		pmd = pmd_offset(pud, 0);
+		ident_pmd_init(info, pmd, addr, next);
+		return PTW_CONTINUE;
+	}
+	pmd = (pmd_t *)info->alloc_pgt_page(info->context);
+	if (!pmd) {
+		ctx->error = true;
+		return -ENOMEM;
+	}
+	ident_pmd_init(info, pmd, addr, next);
+	set_pud(pud, __pud(__pa(pmd) | info->kernpg_flag));
+	return PTW_DESCEND;
+}
+
+static void ident_ptw_pud_exit(p4d_t *p4d, unsigned long start,
+			       unsigned long end, void *data)
+{
+	struct ident_ptw_ctx *ctx = data;
+	struct x86_mapping_info *info = ctx->info;
+	pud_t *pud = ctx->new_pud;
+
+	if (!pud || ctx->error)
+		return;
+	set_p4d(p4d, __p4d(__pa(pud) | info->kernpg_flag | _PAGE_NOPTISHADOW));
 }
 
 int kernel_ident_mapping_init(struct x86_mapping_info *info, pgd_t *pgd_page,
@@ -180,8 +230,17 @@ int kernel_ident_mapping_init(struct x86_mapping_info *info, pgd_t *pgd_page,
 {
 	unsigned long addr = pstart + info->offset;
 	unsigned long end = pend + info->offset;
-	unsigned long next;
-	int result;
+	/* Local struct on stack avoids relocations in x86 boot stub */
+	const struct ptw_ops ops = {
+		.p4d_enter	= ident_ptw_p4d_enter,
+		.p4d_exit	= ident_ptw_p4d_exit,
+		.pud_enter	= ident_ptw_pud_enter,
+		.pud_step	= ident_ptw_pud_step,
+		.pud_exit	= ident_ptw_pud_exit,
+	};
+	struct ident_ptw_ctx ctx = {
+		.info	= info,
+	};
 
 	/* Set the default pagetable flags if not supplied */
 	if (!info->kernpg_flag)
@@ -190,36 +249,7 @@ int kernel_ident_mapping_init(struct x86_mapping_info *info, pgd_t *pgd_page,
 	/* Filter out unsupported __PAGE_KERNEL_* bits: */
 	info->kernpg_flag &= __default_kernel_pte_mask;
 
-	for (; addr < end; addr = next) {
-		pgd_t *pgd = pgd_page + pgd_index(addr);
-		p4d_t *p4d;
-
-		next = pgd_addr_end(addr, end);
-		if (pgd_present(*pgd)) {
-			p4d = p4d_offset(pgd, 0);
-			result = ident_p4d_init(info, p4d, addr, next);
-			if (result)
-				return result;
-			continue;
-		}
-
-		p4d = (p4d_t *)info->alloc_pgt_page(info->context);
-		if (!p4d)
-			return -ENOMEM;
-		result = ident_p4d_init(info, p4d, addr, next);
-		if (result)
-			return result;
-		if (pgtable_l5_enabled()) {
-			set_pgd(pgd, __pgd(__pa(p4d) | info->kernpg_flag | _PAGE_NOPTISHADOW));
-		} else {
-			/*
-			 * With p4d folded, pgd is equal to p4d.
-			 * The pgd entry has to point to the pud page table in this case.
-			 */
-			pud_t *pud = pud_offset(p4d, 0);
-			set_pgd(pgd, __pgd(__pa(pud) | info->kernpg_flag | _PAGE_NOPTISHADOW));
-		}
-	}
-
-	return 0;
+	if (addr >= end)
+		return 0;
+	return ptw_range(pgd_page + pgd_index(addr), addr, end, &ops, &ctx);
 }

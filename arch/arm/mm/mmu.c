@@ -12,6 +12,7 @@
 #include <linux/nodemask.h>
 #include <linux/memblock.h>
 #include <linux/fs.h>
+#include <linux/pagewalk.h>
 #include <linux/vmalloc.h>
 #include <linux/sizes.h>
 
@@ -792,99 +793,83 @@ static void __init __map_init_section(pmd_t *pmd, unsigned long addr,
 	flush_pmd_entry(p);
 }
 
-static void __init alloc_init_pmd(pud_t *pud, unsigned long addr,
-				      unsigned long end, phys_addr_t phys,
-				      const struct mem_type *type,
-				      void *(*alloc)(unsigned long sz), bool ng)
+struct arm_init_ptw_ctx {
+	phys_addr_t			phys;
+	const struct mem_type		*type;
+	bool				ng;
+	void *(*alloc)(unsigned long sz);
+};
+
+static int __init arm_init_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+					unsigned long next, void *data)
 {
-	pmd_t *pmd = pmd_offset(pud, addr);
-	unsigned long next;
+	struct arm_init_ptw_ctx *ctx = data;
 
-	do {
-		/*
-		 * With LPAE, we must loop over to map
-		 * all the pmds for the given range.
-		 */
-		next = pmd_addr_end(addr, end);
+	/*
+	 * Try a section mapping - addr, next and phys must all be
+	 * aligned to a section boundary.
+	 */
+	if (ctx->type->prot_sect &&
+	    ((addr | next | ctx->phys) & ~SECTION_MASK) == 0) {
+		__map_init_section(pmd, addr, next, ctx->phys, ctx->type,
+				   ctx->ng);
+		return PTW_CONTINUE;
+	}
 
-		/*
-		 * Try a section mapping - addr, next and phys must all be
-		 * aligned to a section boundary.
-		 */
-		if (type->prot_sect &&
-				((addr | next | phys) & ~SECTION_MASK) == 0) {
-			__map_init_section(pmd, addr, next, phys, type, ng);
-		} else {
-			alloc_init_pte(pmd, addr, next,
-				       __phys_to_pfn(phys), type, alloc, ng);
-		}
-
-		phys += next - addr;
-
-	} while (pmd++, addr = next, addr != end);
+	return PTW_DESCEND;
 }
 
-static void __init alloc_init_pud(p4d_t *p4d, unsigned long addr,
-				  unsigned long end, phys_addr_t phys,
-				  const struct mem_type *type,
-				  void *(*alloc)(unsigned long sz), bool ng)
+static int __init arm_init_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+					 unsigned long next, void *data)
 {
-	pud_t *pud = pud_offset(p4d, addr);
-	unsigned long next;
+	struct arm_init_ptw_ctx *ctx = data;
 
-	do {
-		next = pud_addr_end(addr, end);
-		alloc_init_pmd(pud, addr, next, phys, type, alloc, ng);
-		phys += next - addr;
-	} while (pud++, addr = next, addr != end);
+	alloc_init_pte(pmd, *addr, next, __phys_to_pfn(ctx->phys), ctx->type,
+		       ctx->alloc, ctx->ng);
+	return PTW_DESCEND;
 }
 
-static void __init alloc_init_p4d(pgd_t *pgd, unsigned long addr,
-				  unsigned long end, phys_addr_t phys,
-				  const struct mem_type *type,
-				  void *(*alloc)(unsigned long sz), bool ng)
+static void __init arm_init_ptw_pmd_post(pmd_t *pmd, unsigned long addr,
+					 unsigned long next, void *data)
 {
-	p4d_t *p4d = p4d_offset(pgd, addr);
-	unsigned long next;
+	struct arm_init_ptw_ctx *ctx = data;
 
-	do {
-		next = p4d_addr_end(addr, end);
-		alloc_init_pud(p4d, addr, next, phys, type, alloc, ng);
-		phys += next - addr;
-	} while (p4d++, addr = next, addr != end);
+	ctx->phys += next - addr;
 }
+
+static const struct ptw_ops arm_init_ptw_ops __initconst = {
+	.pmd_step	= arm_init_ptw_pmd_step,
+	.pmd_post	= arm_init_ptw_pmd_post,
+	.pte_range	= arm_init_ptw_pte_range,
+};
 
 static void __init __create_mapping(struct mm_struct *mm, struct map_desc *md,
 				    void *(*alloc)(unsigned long sz),
 				    bool ng)
 {
 	unsigned long addr, length, end;
-	phys_addr_t phys;
+	struct arm_init_ptw_ctx ctx;
 	const struct mem_type *type;
-	pgd_t *pgd;
 
 	type = &mem_types[md->type];
 
 	addr = md->virtual & PAGE_MASK;
-	phys = __pfn_to_phys(md->pfn);
+	ctx = (struct arm_init_ptw_ctx){
+		.phys	= __pfn_to_phys(md->pfn),
+		.type	= type,
+		.alloc	= alloc,
+		.ng	= ng,
+	};
 	length = PAGE_ALIGN(md->length + (md->virtual & ~PAGE_MASK));
 
-	if (type->prot_l1 == 0 && ((addr | phys | length) & ~SECTION_MASK)) {
+	if (type->prot_l1 == 0 && ((addr | ctx.phys | length) & ~SECTION_MASK)) {
 		pr_warn("BUG: map for 0x%08llx at 0x%08lx can not be mapped using pages, ignoring.\n",
 			(long long)__pfn_to_phys(md->pfn), addr);
 		return;
 	}
 
-	pgd = pgd_offset(mm, addr);
 	end = addr + length;
-	do {
-		unsigned long next = pgd_addr_end(addr, end);
-
-		alloc_init_p4d(pgd, addr, next, phys, type, alloc, ng);
-
-		phys += next - addr;
-		addr = next;
-	} while (pgd++, addr != end);
+	ptw_range(pgd_offset(mm, addr), addr, end, &arm_init_ptw_ops, &ctx);
 }
 
 /*

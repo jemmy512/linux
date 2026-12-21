@@ -250,46 +250,6 @@ static int alloc_init_cont_pte(pmd_t *pmdp, unsigned long addr,
 	return 0;
 }
 
-static int init_pmd(pmd_t *pmdp, unsigned long addr, unsigned long end,
-		    phys_addr_t phys, pgprot_t prot,
-		    phys_addr_t (*pgtable_alloc)(enum pgtable_level), int flags)
-{
-	unsigned long next;
-
-	do {
-		pmd_t old_pmd = READ_ONCE(*pmdp);
-
-		next = pmd_addr_end(addr, end);
-
-		/* try section mapping first */
-		if (((addr | next | phys) & ~PMD_MASK) == 0 &&
-		    (flags & NO_BLOCK_MAPPINGS) == 0 &&
-		    !pmd_table(old_pmd)) {
-			WARN_ON(!pmd_set_huge(pmdp, phys, prot));
-
-			/*
-			 * After the PMD entry has been populated once, we
-			 * only allow updates to the permission attributes.
-			 */
-			BUG_ON(!pgattr_change_is_safe(pmd_val(old_pmd),
-						      READ_ONCE(pmd_val(*pmdp))));
-		} else {
-			int ret;
-
-			ret = alloc_init_cont_pte(pmdp, addr, next, phys, prot,
-						  pgtable_alloc, flags);
-			if (ret)
-				return ret;
-
-			VM_WARN_ON_ONCE(pmd_val(old_pmd) != 0 &&
-					pmd_val(old_pmd) != READ_ONCE(pmd_val(*pmdp)));
-		}
-		phys += next - addr;
-	} while (pmdp++, addr = next, addr != end);
-
-	return 0;
-}
-
 static bool pmd_range_has_valid_noncont(pmd_t *pmdp)
 {
 	for (int i = 0; i < CONT_PMDS; i++) {
@@ -301,16 +261,150 @@ static bool pmd_range_has_valid_noncont(pmd_t *pmdp)
 	return false;
 }
 
-static int alloc_init_cont_pmd(pud_t *pudp, unsigned long addr,
-			       unsigned long end, phys_addr_t phys,
-			       pgprot_t prot,
-			       phys_addr_t (*pgtable_alloc)(enum pgtable_level),
-			       int flags)
+struct arm64_init_ptw_ctx {
+	phys_addr_t	phys;
+	pgprot_t	prot;
+	pgprot_t	pmd_prot;
+	phys_addr_t (*pgtable_alloc)(enum pgtable_level);
+	int		flags;
+	unsigned long	pud_end;
+	unsigned long	cont_pmd_end;
+	p4d_t		old_p4d;
+	pud_t		old_pud;
+	pmd_t		old_pmd;
+};
+
+static int arm64_ptw_p4d_enter(pgd_t *pgdp, unsigned long addr,
+			       unsigned long end, p4d_t **p4dp, void *data)
 {
-	int ret;
-	unsigned long next;
+	struct arm64_init_ptw_ctx *ctx = data;
+	pgd_t pgd = READ_ONCE(*pgdp);
+
+	if (pgd_none(pgd)) {
+		pgdval_t pgdval = PGD_TYPE_TABLE | PGD_TABLE_UXN | PGD_TABLE_AF;
+		phys_addr_t p4d_phys;
+
+		if (ctx->flags & NO_EXEC_MAPPINGS)
+			pgdval |= PGD_TABLE_PXN;
+		BUG_ON(!ctx->pgtable_alloc);
+		p4d_phys = ctx->pgtable_alloc(PGTABLE_LEVEL_P4D);
+		if (p4d_phys == INVALID_PHYS_ADDR)
+			return -ENOMEM;
+		*p4dp = p4d_set_fixmap(p4d_phys);
+		init_clear_pgtable(*p4dp);
+		*p4dp += p4d_index(addr);
+		__pgd_populate(pgdp, p4d_phys, pgdval);
+	} else {
+		BUG_ON(pgd_bad(pgd));
+		*p4dp = p4d_set_fixmap_offset(pgdp, addr);
+	}
+
+	return PTW_DESCEND;
+}
+
+static int arm64_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+
+	ctx->old_p4d = READ_ONCE(*p4dp);
+	return PTW_DESCEND;
+}
+
+static void arm64_ptw_p4d_post(p4d_t *p4dp, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+
+	VM_WARN_ON_ONCE(p4d_val(ctx->old_p4d) != 0 &&
+			p4d_val(ctx->old_p4d) != READ_ONCE(p4d_val(*p4dp)));
+}
+
+static void arm64_ptw_p4d_exit(pgd_t *pgdp, unsigned long addr,
+			       unsigned long end, void *data)
+{
+	p4d_clear_fixmap();
+}
+
+static int arm64_ptw_pud_enter(p4d_t *p4dp, unsigned long addr,
+			       unsigned long end, pud_t **pudp, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+	p4d_t p4d = READ_ONCE(*p4dp);
+
+	if (p4d_none(p4d)) {
+		p4dval_t p4dval = P4D_TYPE_TABLE | P4D_TABLE_UXN | P4D_TABLE_AF;
+		phys_addr_t pud_phys;
+
+		if (ctx->flags & NO_EXEC_MAPPINGS)
+			p4dval |= P4D_TABLE_PXN;
+		BUG_ON(!ctx->pgtable_alloc);
+		pud_phys = ctx->pgtable_alloc(PGTABLE_LEVEL_PUD);
+		if (pud_phys == INVALID_PHYS_ADDR)
+			return -ENOMEM;
+		*pudp = pud_set_fixmap(pud_phys);
+		init_clear_pgtable(*pudp);
+		*pudp += pud_index(addr);
+		__p4d_populate(p4dp, pud_phys, p4dval);
+	} else {
+		BUG_ON(p4d_bad(p4d));
+		*pudp = pud_set_fixmap_offset(p4dp, addr);
+	}
+
+	return PTW_DESCEND;
+}
+
+static int arm64_ptw_pud_step(pud_t *pudp, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+	pud_t old_pud = READ_ONCE(*pudp);
+
+	ctx->old_pud = old_pud;
+
+	/*
+	 * For 4K granule only, attempt to put down a 1GB block
+	 */
+	if (pud_sect_supported() &&
+	    ((addr | next | ctx->phys) & ~PUD_MASK) == 0 &&
+	    (ctx->flags & NO_BLOCK_MAPPINGS) == 0 &&
+	    !pud_table(old_pud)) {
+		WARN_ON(!pud_set_huge(pudp, ctx->phys, ctx->prot));
+
+		/*
+		 * After the PUD entry has been populated once, we
+		 * only allow updates to the permission attributes.
+		 */
+		BUG_ON(!pgattr_change_is_safe(pud_val(old_pud),
+					      READ_ONCE(pud_val(*pudp))));
+		ctx->phys += next - addr;
+		return PTW_CONTINUE;
+	}
+
+	return PTW_DESCEND;
+}
+
+static void arm64_ptw_pud_post(pud_t *pudp, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+
+	if (!pud_leaf(READ_ONCE(*pudp)))
+		VM_WARN_ON_ONCE(pud_val(ctx->old_pud) != 0 &&
+				pud_val(ctx->old_pud) != READ_ONCE(pud_val(*pudp)));
+}
+
+static void arm64_ptw_pud_exit(p4d_t *p4dp, unsigned long addr,
+			       unsigned long end, void *data)
+{
+	pud_clear_fixmap();
+}
+
+static int arm64_ptw_pmd_enter(pud_t *pudp, unsigned long addr,
+			       unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
 	pud_t pud = READ_ONCE(*pudp);
-	pmd_t *pmdp;
 
 	/*
 	 * Check for initial section mappings in the pgd/pud.
@@ -320,163 +414,111 @@ static int alloc_init_cont_pmd(pud_t *pudp, unsigned long addr,
 		pudval_t pudval = PUD_TYPE_TABLE | PUD_TABLE_UXN | PUD_TABLE_AF;
 		phys_addr_t pmd_phys;
 
-		if (flags & NO_EXEC_MAPPINGS)
+		if (ctx->flags & NO_EXEC_MAPPINGS)
 			pudval |= PUD_TABLE_PXN;
-		BUG_ON(!pgtable_alloc);
-		pmd_phys = pgtable_alloc(PGTABLE_LEVEL_PMD);
+		BUG_ON(!ctx->pgtable_alloc);
+		pmd_phys = ctx->pgtable_alloc(PGTABLE_LEVEL_PMD);
 		if (pmd_phys == INVALID_PHYS_ADDR)
 			return -ENOMEM;
-		pmdp = pmd_set_fixmap(pmd_phys);
-		init_clear_pgtable(pmdp);
-		pmdp += pmd_index(addr);
+		*pmdp = pmd_set_fixmap(pmd_phys);
+		init_clear_pgtable(*pmdp);
+		*pmdp += pmd_index(addr);
 		__pud_populate(pudp, pmd_phys, pudval);
 	} else {
 		BUG_ON(pud_bad(pud));
-		pmdp = pmd_set_fixmap_offset(pudp, addr);
+		*pmdp = pmd_set_fixmap_offset(pudp, addr);
 	}
 
-	do {
-		pgprot_t __prot = prot;
+	ctx->pud_end = end;
+	ctx->cont_pmd_end = addr;
+	return PTW_DESCEND;
+}
 
-		next = pmd_cont_addr_end(addr, end);
+static int arm64_ptw_pmd_step(pmd_t *pmdp, unsigned long addr,
+			      unsigned long next, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+	pmd_t old_pmd = READ_ONCE(*pmdp);
+
+	if (addr == ctx->cont_pmd_end) {
+		unsigned long cont_end = pmd_cont_addr_end(addr, ctx->pud_end);
+		pgprot_t __prot = ctx->prot;
 
 		/* use a contiguous mapping if the range is suitably aligned */
-		if ((((addr | next | phys) & ~CONT_PMD_MASK) == 0) &&
-		    (flags & NO_CONT_MAPPINGS) == 0 &&
+		if ((((addr | cont_end | ctx->phys) & ~CONT_PMD_MASK) == 0) &&
+		    (ctx->flags & NO_CONT_MAPPINGS) == 0 &&
 		    !pmd_range_has_valid_noncont(pmdp))
-			__prot = __pgprot(pgprot_val(prot) | PTE_CONT);
+			__prot = __pgprot(pgprot_val(__prot) | PTE_CONT);
 
-		ret = init_pmd(pmdp, addr, next, phys, __prot, pgtable_alloc, flags);
-		if (ret)
-			goto out;
-
-		pmdp += pmd_index(next) - pmd_index(addr);
-		phys += next - addr;
-	} while (addr = next, addr != end);
-
-out:
-	pmd_clear_fixmap();
-
-	return ret;
-}
-
-static int alloc_init_pud(p4d_t *p4dp, unsigned long addr, unsigned long end,
-			  phys_addr_t phys, pgprot_t prot,
-			  phys_addr_t (*pgtable_alloc)(enum pgtable_level),
-			  int flags)
-{
-	int ret = 0;
-	unsigned long next;
-	p4d_t p4d = READ_ONCE(*p4dp);
-	pud_t *pudp;
-
-	if (p4d_none(p4d)) {
-		p4dval_t p4dval = P4D_TYPE_TABLE | P4D_TABLE_UXN | P4D_TABLE_AF;
-		phys_addr_t pud_phys;
-
-		if (flags & NO_EXEC_MAPPINGS)
-			p4dval |= P4D_TABLE_PXN;
-		BUG_ON(!pgtable_alloc);
-		pud_phys = pgtable_alloc(PGTABLE_LEVEL_PUD);
-		if (pud_phys == INVALID_PHYS_ADDR)
-			return -ENOMEM;
-		pudp = pud_set_fixmap(pud_phys);
-		init_clear_pgtable(pudp);
-		pudp += pud_index(addr);
-		__p4d_populate(p4dp, pud_phys, p4dval);
-	} else {
-		BUG_ON(p4d_bad(p4d));
-		pudp = pud_set_fixmap_offset(p4dp, addr);
+		ctx->cont_pmd_end = cont_end;
+		ctx->pmd_prot = __prot;
 	}
 
-	do {
-		pud_t old_pud = READ_ONCE(*pudp);
+	ctx->old_pmd = old_pmd;
 
-		next = pud_addr_end(addr, end);
+	/* try section mapping first */
+	if (((addr | next | ctx->phys) & ~PMD_MASK) == 0 &&
+	    (ctx->flags & NO_BLOCK_MAPPINGS) == 0 &&
+	    !pmd_table(old_pmd)) {
+		WARN_ON(!pmd_set_huge(pmdp, ctx->phys, ctx->pmd_prot));
 
 		/*
-		 * For 4K granule only, attempt to put down a 1GB block
+		 * After the PMD entry has been populated once, we
+		 * only allow updates to the permission attributes.
 		 */
-		if (pud_sect_supported() &&
-		   ((addr | next | phys) & ~PUD_MASK) == 0 &&
-		    (flags & NO_BLOCK_MAPPINGS) == 0 &&
-		    !pud_table(old_pud)) {
-			WARN_ON(!pud_set_huge(pudp, phys, prot));
-
-			/*
-			 * After the PUD entry has been populated once, we
-			 * only allow updates to the permission attributes.
-			 */
-			BUG_ON(!pgattr_change_is_safe(pud_val(old_pud),
-						      READ_ONCE(pud_val(*pudp))));
-		} else {
-			ret = alloc_init_cont_pmd(pudp, addr, next, phys, prot,
-						  pgtable_alloc, flags);
-			if (ret)
-				goto out;
-
-			VM_WARN_ON_ONCE(pud_val(old_pud) != 0 &&
-					pud_val(old_pud) != READ_ONCE(pud_val(*pudp)));
-		}
-		phys += next - addr;
-	} while (pudp++, addr = next, addr != end);
-
-out:
-	pud_clear_fixmap();
-
-	return ret;
-}
-
-static int alloc_init_p4d(pgd_t *pgdp, unsigned long addr, unsigned long end,
-			  phys_addr_t phys, pgprot_t prot,
-			  phys_addr_t (*pgtable_alloc)(enum pgtable_level),
-			  int flags)
-{
-	int ret;
-	unsigned long next;
-	pgd_t pgd = READ_ONCE(*pgdp);
-	p4d_t *p4dp;
-
-	if (pgd_none(pgd)) {
-		pgdval_t pgdval = PGD_TYPE_TABLE | PGD_TABLE_UXN | PGD_TABLE_AF;
-		phys_addr_t p4d_phys;
-
-		if (flags & NO_EXEC_MAPPINGS)
-			pgdval |= PGD_TABLE_PXN;
-		BUG_ON(!pgtable_alloc);
-		p4d_phys = pgtable_alloc(PGTABLE_LEVEL_P4D);
-		if (p4d_phys == INVALID_PHYS_ADDR)
-			return -ENOMEM;
-		p4dp = p4d_set_fixmap(p4d_phys);
-		init_clear_pgtable(p4dp);
-		p4dp += p4d_index(addr);
-		__pgd_populate(pgdp, p4d_phys, pgdval);
-	} else {
-		BUG_ON(pgd_bad(pgd));
-		p4dp = p4d_set_fixmap_offset(pgdp, addr);
+		BUG_ON(!pgattr_change_is_safe(pmd_val(old_pmd),
+					      READ_ONCE(pmd_val(*pmdp))));
+		return PTW_CONTINUE;
 	}
 
-	do {
-		p4d_t old_p4d = READ_ONCE(*p4dp);
-
-		next = p4d_addr_end(addr, end);
-
-		ret = alloc_init_pud(p4dp, addr, next, phys, prot,
-				     pgtable_alloc, flags);
-		if (ret)
-			goto out;
-
-		VM_WARN_ON_ONCE(p4d_val(old_p4d) != 0 &&
-				p4d_val(old_p4d) != READ_ONCE(p4d_val(*p4dp)));
-
-		phys += next - addr;
-	} while (p4dp++, addr = next, addr != end);
-
-out:
-	p4d_clear_fixmap();
-
-	return ret;
+	return PTW_DESCEND;
 }
+
+static int arm64_ptw_pte_range(pmd_t *pmdp, unsigned long *addr,
+			       unsigned long next, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+	int ret;
+
+	ret = alloc_init_cont_pte(pmdp, *addr, next, ctx->phys, ctx->pmd_prot,
+				  ctx->pgtable_alloc, ctx->flags);
+	if (ret)
+		return ret;
+
+	VM_WARN_ON_ONCE(pmd_val(ctx->old_pmd) != 0 &&
+			pmd_val(ctx->old_pmd) != READ_ONCE(pmd_val(*pmdp)));
+	return PTW_DESCEND;
+}
+
+static void arm64_ptw_pmd_post(pmd_t *pmdp, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct arm64_init_ptw_ctx *ctx = data;
+
+	ctx->phys += next - addr;
+}
+
+static void arm64_ptw_pmd_exit(pud_t *pudp, unsigned long addr,
+			       unsigned long end, void *data)
+{
+	pmd_clear_fixmap();
+}
+
+static const struct ptw_ops arm64_init_ptw_ops = {
+	.p4d_enter	= arm64_ptw_p4d_enter,
+	.p4d_step	= arm64_ptw_p4d_step,
+	.p4d_post	= arm64_ptw_p4d_post,
+	.p4d_exit	= arm64_ptw_p4d_exit,
+	.pud_enter	= arm64_ptw_pud_enter,
+	.pud_step	= arm64_ptw_pud_step,
+	.pud_post	= arm64_ptw_pud_post,
+	.pud_exit	= arm64_ptw_pud_exit,
+	.pmd_enter	= arm64_ptw_pmd_enter,
+	.pmd_step	= arm64_ptw_pmd_step,
+	.pmd_post	= arm64_ptw_pmd_post,
+	.pmd_exit	= arm64_ptw_pmd_exit,
+	.pte_range	= arm64_ptw_pte_range,
+};
 
 static int __create_pgd_mapping_locked(pgd_t *pgdir, phys_addr_t phys,
 				       unsigned long virt, phys_addr_t size,
@@ -484,9 +526,8 @@ static int __create_pgd_mapping_locked(pgd_t *pgdir, phys_addr_t phys,
 				       phys_addr_t (*pgtable_alloc)(enum pgtable_level),
 				       int flags)
 {
-	int ret;
-	unsigned long addr, end, next;
-	pgd_t *pgdp = pgd_offset_pgd(pgdir, virt);
+	struct arm64_init_ptw_ctx ctx;
+	unsigned long addr, end;
 
 	/*
 	 * If the virtual and physical address don't have the same offset
@@ -495,20 +536,20 @@ static int __create_pgd_mapping_locked(pgd_t *pgdir, phys_addr_t phys,
 	if (WARN_ON((phys ^ virt) & ~PAGE_MASK))
 		return -EINVAL;
 
-	phys &= PAGE_MASK;
 	addr = virt & PAGE_MASK;
 	end = PAGE_ALIGN(virt + size);
+	if (addr == end)
+		return 0;
 
-	do {
-		next = pgd_addr_end(addr, end);
-		ret = alloc_init_p4d(pgdp, addr, next, phys, prot, pgtable_alloc,
-				     flags);
-		if (ret)
-			return ret;
-		phys += next - addr;
-	} while (pgdp++, addr = next, addr != end);
+	ctx = (struct arm64_init_ptw_ctx){
+		.phys		= phys & PAGE_MASK,
+		.prot		= prot,
+		.pgtable_alloc	= pgtable_alloc,
+		.flags		= flags,
+	};
 
-	return 0;
+	return ptw_range(pgd_offset_pgd(pgdir, addr), addr, end,
+			 &arm64_init_ptw_ops, &ctx);
 }
 
 static int __create_pgd_mapping(pgd_t *pgdir, phys_addr_t phys,
@@ -1542,100 +1583,104 @@ static void unmap_hotplug_pte_range(pmd_t *pmdp, unsigned long addr,
 	} while (addr += PAGE_SIZE, addr < end);
 }
 
-static void unmap_hotplug_pmd_range(pud_t *pudp, unsigned long addr,
-				    unsigned long end, bool free_mapped,
-				    struct vmem_altmap *altmap)
+struct unmap_hotplug_ptw_ctx {
+	bool			free_mapped;
+	struct vmem_altmap	*altmap;
+};
+
+static int unmap_hotplug_ptw_pgd_step(pgd_t *pgdp, unsigned long addr,
+				      unsigned long next, void *data)
 {
-	unsigned long next;
-	pmd_t *pmdp, pmd;
+	pgd_t pgd = READ_ONCE(*pgdp);
 
-	do {
-		next = pmd_addr_end(addr, end);
-		pmdp = pmd_offset(pudp, addr);
-		pmd = READ_ONCE(*pmdp);
-		if (pmd_none(pmd))
-			continue;
+	if (pgd_none(pgd))
+		return PTW_CONTINUE;
+	WARN_ON(!pgd_present(pgd));
+	return PTW_DESCEND;
+}
 
-		WARN_ON(!pmd_present(pmd));
-		if (pmd_leaf(pmd)) {
-			pmd_clear(pmdp);
-			if (free_mapped) {
-				/* CONT blocks are not supported in the vmemmap */
-				WARN_ON(pmd_cont(pmd));
-				/*
-				 * Invalidating a block entry requires just
-				 * a single overlapping TLB invalidation,
-				 * so limit the range of the flush to a single
-				 * page.
-				 */
-				flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
-				free_hotplug_page_range(pmd_page(pmd),
-							PMD_SIZE, altmap);
-			}
-			/* unmap_hotplug_range() flushes TLB for !free_mapped */
-			continue;
+static int unmap_hotplug_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+				      unsigned long next, void *data)
+{
+	p4d_t p4d = READ_ONCE(*p4dp);
+
+	if (p4d_none(p4d))
+		return PTW_CONTINUE;
+	WARN_ON(!p4d_present(p4d));
+	return PTW_DESCEND;
+}
+
+static int unmap_hotplug_ptw_pud_step(pud_t *pudp, unsigned long addr,
+				      unsigned long next, void *data)
+{
+	struct unmap_hotplug_ptw_ctx *ctx = data;
+	pud_t pud = READ_ONCE(*pudp);
+
+	if (pud_none(pud))
+		return PTW_CONTINUE;
+	WARN_ON(!pud_present(pud));
+	if (pud_leaf(pud)) {
+		pud_clear(pudp);
+		if (ctx->free_mapped) {
+			/* See comment in unmap_hotplug_ptw_pmd_step(). */
+			flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
+			free_hotplug_page_range(pud_page(pud), PUD_SIZE,
+						ctx->altmap);
 		}
-		WARN_ON(!pmd_table(pmd));
-		unmap_hotplug_pte_range(pmdp, addr, next, free_mapped, altmap);
-	} while (addr = next, addr < end);
+		/* unmap_hotplug_range() flushes TLB for !free_mapped */
+		return PTW_CONTINUE;
+	}
+	WARN_ON(!pud_table(pud));
+	return PTW_DESCEND;
 }
 
-static void unmap_hotplug_pud_range(p4d_t *p4dp, unsigned long addr,
-				    unsigned long end, bool free_mapped,
-				    struct vmem_altmap *altmap)
+static int unmap_hotplug_ptw_pmd_step(pmd_t *pmdp, unsigned long addr,
+				      unsigned long next, void *data)
 {
-	unsigned long next;
-	pud_t *pudp, pud;
+	struct unmap_hotplug_ptw_ctx *ctx = data;
+	pmd_t pmd = READ_ONCE(*pmdp);
 
-	do {
-		next = pud_addr_end(addr, end);
-		pudp = pud_offset(p4dp, addr);
-		pud = READ_ONCE(*pudp);
-		if (pud_none(pud))
-			continue;
-
-		WARN_ON(!pud_present(pud));
-		if (pud_leaf(pud)) {
-			pud_clear(pudp);
-			if (free_mapped) {
-				/* See comment in unmap_hotplug_pmd_range(). */
-				flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
-				free_hotplug_page_range(pud_page(pud),
-							PUD_SIZE, altmap);
-			}
-			/* unmap_hotplug_range() flushes TLB for !free_mapped */
-			continue;
+	if (pmd_none(pmd))
+		return PTW_CONTINUE;
+	WARN_ON(!pmd_present(pmd));
+	if (pmd_leaf(pmd)) {
+		pmd_clear(pmdp);
+		if (ctx->free_mapped) {
+			/* CONT blocks are not supported in the vmemmap */
+			WARN_ON(pmd_cont(pmd));
+			/*
+			 * Invalidating a block entry requires just
+			 * a single overlapping TLB invalidation,
+			 * so limit the range of the flush to a single
+			 * page.
+			 */
+			flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
+			free_hotplug_page_range(pmd_page(pmd), PMD_SIZE,
+						ctx->altmap);
 		}
-		WARN_ON(!pud_table(pud));
-		unmap_hotplug_pmd_range(pudp, addr, next, free_mapped, altmap);
-	} while (addr = next, addr < end);
+		/* unmap_hotplug_range() flushes TLB for !free_mapped */
+		return PTW_CONTINUE;
+	}
+	WARN_ON(!pmd_table(pmd));
+	unmap_hotplug_pte_range(pmdp, addr, next, ctx->free_mapped,
+				ctx->altmap);
+	return PTW_DESCEND;
 }
 
-static void unmap_hotplug_p4d_range(pgd_t *pgdp, unsigned long addr,
-				    unsigned long end, bool free_mapped,
-				    struct vmem_altmap *altmap)
-{
-	unsigned long next;
-	p4d_t *p4dp, p4d;
-
-	do {
-		next = p4d_addr_end(addr, end);
-		p4dp = p4d_offset(pgdp, addr);
-		p4d = READ_ONCE(*p4dp);
-		if (p4d_none(p4d))
-			continue;
-
-		WARN_ON(!p4d_present(p4d));
-		unmap_hotplug_pud_range(p4dp, addr, next, free_mapped, altmap);
-	} while (addr = next, addr < end);
-}
+static const struct ptw_ops unmap_hotplug_ptw_ops = {
+	.pgd_step	= unmap_hotplug_ptw_pgd_step,
+	.p4d_step	= unmap_hotplug_ptw_p4d_step,
+	.pud_step	= unmap_hotplug_ptw_pud_step,
+	.pmd_step	= unmap_hotplug_ptw_pmd_step,
+};
 
 static void unmap_hotplug_range(unsigned long addr, unsigned long end,
 				bool free_mapped, struct vmem_altmap *altmap)
 {
-	unsigned long start = addr;
-	unsigned long next;
-	pgd_t *pgdp, pgd;
+	struct unmap_hotplug_ptw_ctx ctx = {
+		.free_mapped	= free_mapped,
+		.altmap		= altmap,
+	};
 
 	/*
 	 * altmap can only be used as vmemmap mapping backing memory.
@@ -1645,19 +1690,12 @@ static void unmap_hotplug_range(unsigned long addr, unsigned long end,
 	 */
 	WARN_ON(!free_mapped && altmap);
 
-	do {
-		next = pgd_addr_end(addr, end);
-		pgdp = pgd_offset_k(addr);
-		pgd = READ_ONCE(*pgdp);
-		if (pgd_none(pgd))
-			continue;
-
-		WARN_ON(!pgd_present(pgd));
-		unmap_hotplug_p4d_range(pgdp, addr, next, free_mapped, altmap);
-	} while (addr = next, addr < end);
+	if (addr >= end)
+		return;
+	ptw_range(pgd_offset_k(addr), addr, end, &unmap_hotplug_ptw_ops, &ctx);
 
 	if (!free_mapped)
-		flush_tlb_kernel_range(start, end);
+		flush_tlb_kernel_range(addr, end);
 }
 
 static void free_empty_pte_table(pmd_t *pmdp, unsigned long addr,
@@ -1697,115 +1735,46 @@ static void free_empty_pte_table(pmd_t *pmdp, unsigned long addr,
 	free_hotplug_pgtable_page(virt_to_page(ptep));
 }
 
-static void free_empty_pmd_table(pud_t *pudp, unsigned long addr,
-				 unsigned long end, unsigned long floor,
-				 unsigned long ceiling)
+struct free_empty_ptw_ctx {
+	unsigned long	floor;
+	unsigned long	ceiling;
+};
+
+static int free_empty_ptw_pgd_step(pgd_t *pgdp, unsigned long addr,
+				   unsigned long next, void *data)
 {
-	pmd_t *pmdp, pmd;
-	unsigned long i, next, start = addr;
+	pgd_t pgd = READ_ONCE(*pgdp);
 
-	do {
-		next = pmd_addr_end(addr, end);
-		pmdp = pmd_offset(pudp, addr);
-		pmd = READ_ONCE(*pmdp);
-		if (pmd_none(pmd))
-			continue;
-
-		WARN_ON(!pmd_present(pmd) || !pmd_table(pmd));
-		free_empty_pte_table(pmdp, addr, next, floor, ceiling);
-	} while (addr = next, addr < end);
-
-	if (CONFIG_PGTABLE_LEVELS <= 2)
-		return;
-
-	if (!pgtable_range_aligned(start, end, floor, ceiling, PUD_MASK))
-		return;
-
-	/*
-	 * Check whether we can free the pmd page if the rest of the
-	 * entries are empty. Overlap with other regions have been
-	 * handled by the floor/ceiling check.
-	 */
-	pmdp = pmd_offset(pudp, 0UL);
-	for (i = 0; i < PTRS_PER_PMD; i++) {
-		if (!pmd_none(READ_ONCE(pmdp[i])))
-			return;
-	}
-
-	pud_clear(pudp);
-	__flush_tlb_kernel_pgtable(start);
-	free_hotplug_pgtable_page(virt_to_page(pmdp));
+	if (pgd_none(pgd))
+		return PTW_CONTINUE;
+	WARN_ON(!pgd_present(pgd));
+	return PTW_DESCEND;
 }
 
-static void free_empty_pud_table(p4d_t *p4dp, unsigned long addr,
-				 unsigned long end, unsigned long floor,
-				 unsigned long ceiling)
+static int free_empty_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+				   unsigned long next, void *data)
 {
-	pud_t *pudp, pud;
-	unsigned long i, next, start = addr;
+	p4d_t p4d = READ_ONCE(*p4dp);
 
-	do {
-		next = pud_addr_end(addr, end);
-		pudp = pud_offset(p4dp, addr);
-		pud = READ_ONCE(*pudp);
-		if (pud_none(pud))
-			continue;
-
-		WARN_ON(!pud_present(pud) || !pud_table(pud));
-		free_empty_pmd_table(pudp, addr, next, floor, ceiling);
-	} while (addr = next, addr < end);
-
-	if (!pgtable_l4_enabled())
-		return;
-
-	if (!pgtable_range_aligned(start, end, floor, ceiling, P4D_MASK))
-		return;
-
-	/*
-	 * Check whether we can free the pud page if the rest of the
-	 * entries are empty. Overlap with other regions have been
-	 * handled by the floor/ceiling check.
-	 */
-	pudp = pud_offset(p4dp, 0UL);
-	for (i = 0; i < PTRS_PER_PUD; i++) {
-		if (!pud_none(READ_ONCE(pudp[i])))
-			return;
-	}
-
-	p4d_clear(p4dp);
-	__flush_tlb_kernel_pgtable(start);
-	free_hotplug_pgtable_page(virt_to_page(pudp));
+	if (p4d_none(p4d))
+		return PTW_CONTINUE;
+	WARN_ON(!p4d_present(p4d));
+	return PTW_DESCEND;
 }
 
-static void free_empty_p4d_table(pgd_t *pgdp, unsigned long addr,
-				 unsigned long end, unsigned long floor,
-				 unsigned long ceiling)
+static void free_empty_ptw_p4d_exit(pgd_t *pgdp, unsigned long start,
+				    unsigned long end, void *data)
 {
-	p4d_t *p4dp, p4d;
-	unsigned long i, next, start = addr;
-
-	do {
-		next = p4d_addr_end(addr, end);
-		p4dp = p4d_offset(pgdp, addr);
-		p4d = READ_ONCE(*p4dp);
-		if (p4d_none(p4d))
-			continue;
-
-		WARN_ON(!p4d_present(p4d));
-		free_empty_pud_table(p4dp, addr, next, floor, ceiling);
-	} while (addr = next, addr < end);
+	struct free_empty_ptw_ctx *ctx = data;
+	p4d_t *p4dp;
+	unsigned long i;
 
 	if (!pgtable_l5_enabled())
 		return;
-
-	if (!pgtable_range_aligned(start, end, floor, ceiling, PGDIR_MASK))
+	if (!pgtable_range_aligned(start, end, ctx->floor, ctx->ceiling,
+				   PGDIR_MASK))
 		return;
 
-	/*
-	 * Check whether we can free the p4d page if the rest of the
-	 * entries are empty. Overlap with other regions have been
-	 * handled by the floor/ceiling check.
-	 */
 	p4dp = p4d_offset(pgdp, 0UL);
 	for (i = 0; i < PTRS_PER_P4D; i++) {
 		if (!p4d_none(READ_ONCE(p4dp[i])))
@@ -1817,22 +1786,99 @@ static void free_empty_p4d_table(pgd_t *pgdp, unsigned long addr,
 	free_hotplug_pgtable_page(virt_to_page(p4dp));
 }
 
+static int free_empty_ptw_pud_step(pud_t *pudp, unsigned long addr,
+				   unsigned long next, void *data)
+{
+	pud_t pud = READ_ONCE(*pudp);
+
+	if (pud_none(pud))
+		return PTW_CONTINUE;
+	WARN_ON(!pud_present(pud) || !pud_table(pud));
+	return PTW_DESCEND;
+}
+
+static void free_empty_ptw_pud_exit(p4d_t *p4dp, unsigned long start,
+				    unsigned long end, void *data)
+{
+	struct free_empty_ptw_ctx *ctx = data;
+	pud_t *pudp;
+	unsigned long i;
+
+	if (!pgtable_l4_enabled())
+		return;
+	if (!pgtable_range_aligned(start, end, ctx->floor, ctx->ceiling,
+				   P4D_MASK))
+		return;
+
+	pudp = pud_offset(p4dp, 0UL);
+	for (i = 0; i < PTRS_PER_PUD; i++) {
+		if (!pud_none(READ_ONCE(pudp[i])))
+			return;
+	}
+
+	p4d_clear(p4dp);
+	__flush_tlb_kernel_pgtable(start);
+	free_hotplug_pgtable_page(virt_to_page(pudp));
+}
+
+static int free_empty_ptw_pmd_step(pmd_t *pmdp, unsigned long addr,
+				   unsigned long next, void *data)
+{
+	struct free_empty_ptw_ctx *ctx = data;
+	pmd_t pmd = READ_ONCE(*pmdp);
+
+	if (pmd_none(pmd))
+		return PTW_CONTINUE;
+	WARN_ON(!pmd_present(pmd) || !pmd_table(pmd));
+	free_empty_pte_table(pmdp, addr, next, ctx->floor, ctx->ceiling);
+	return PTW_DESCEND;
+}
+
+static void free_empty_ptw_pmd_exit(pud_t *pudp, unsigned long start,
+				    unsigned long end, void *data)
+{
+	struct free_empty_ptw_ctx *ctx = data;
+	pmd_t *pmdp;
+	unsigned long i;
+
+	if (CONFIG_PGTABLE_LEVELS <= 2)
+		return;
+	if (!pgtable_range_aligned(start, end, ctx->floor, ctx->ceiling,
+				   PUD_MASK))
+		return;
+
+	pmdp = pmd_offset(pudp, 0UL);
+	for (i = 0; i < PTRS_PER_PMD; i++) {
+		if (!pmd_none(READ_ONCE(pmdp[i])))
+			return;
+	}
+
+	pud_clear(pudp);
+	__flush_tlb_kernel_pgtable(start);
+	free_hotplug_pgtable_page(virt_to_page(pmdp));
+}
+
+static const struct ptw_ops free_empty_ptw_ops = {
+	.pgd_step	= free_empty_ptw_pgd_step,
+	.p4d_step	= free_empty_ptw_p4d_step,
+	.p4d_exit	= free_empty_ptw_p4d_exit,
+	.pud_step	= free_empty_ptw_pud_step,
+	.pud_exit	= free_empty_ptw_pud_exit,
+	.pmd_step	= free_empty_ptw_pmd_step,
+	.pmd_exit	= free_empty_ptw_pmd_exit,
+};
+
 static void free_empty_tables(unsigned long addr, unsigned long end,
 			      unsigned long floor, unsigned long ceiling)
 {
-	unsigned long next;
-	pgd_t *pgdp, pgd;
+	struct free_empty_ptw_ctx ctx = {
+		.floor		= floor,
+		.ceiling	= ceiling,
+	};
 
-	do {
-		next = pgd_addr_end(addr, end);
-		pgdp = pgd_offset_k(addr);
-		pgd = READ_ONCE(*pgdp);
-		if (pgd_none(pgd))
-			continue;
-
-		WARN_ON(!pgd_present(pgd));
-		free_empty_p4d_table(pgdp, addr, next, floor, ceiling);
-	} while (addr = next, addr < end);
+	if (addr >= end)
+		return;
+	ptw_range(pgd_offset_k(addr), addr, end, &free_empty_ptw_ops, &ctx);
 }
 #endif
 

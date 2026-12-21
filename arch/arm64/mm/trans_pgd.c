@@ -24,6 +24,7 @@
 #include <linux/bug.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
+#include <linux/pagewalk.h>
 #include <linux/kfence.h>
 
 static void *trans_alloc(struct trans_pgd_info *info)
@@ -56,121 +57,168 @@ static int copy_pte(struct trans_pgd_info *info, pmd_t *dst_pmdp,
 	return 0;
 }
 
-static int copy_pmd(struct trans_pgd_info *info, pud_t *dst_pudp,
-		    pud_t *src_pudp, unsigned long start, unsigned long end)
-{
-	pmd_t *src_pmdp;
-	pmd_t *dst_pmdp;
-	unsigned long next;
-	unsigned long addr = start;
-
-	if (pud_none(READ_ONCE(*dst_pudp))) {
-		dst_pmdp = trans_alloc(info);
-		if (!dst_pmdp)
-			return -ENOMEM;
-		pud_populate(NULL, dst_pudp, dst_pmdp);
-	}
-	dst_pmdp = pmd_offset(dst_pudp, start);
-
-	src_pmdp = pmd_offset(src_pudp, start);
-	do {
-		pmd_t pmd = READ_ONCE(*src_pmdp);
-
-		next = pmd_addr_end(addr, end);
-		if (pmd_none(pmd))
-			continue;
-		if (pmd_table(pmd)) {
-			if (copy_pte(info, dst_pmdp, src_pmdp, addr, next))
-				return -ENOMEM;
-		} else {
-			set_pmd(dst_pmdp, pmd_mkvalid_k(pmd_mkwrite_novma(pmd)));
-		}
-	} while (dst_pmdp++, src_pmdp++, addr = next, addr != end);
-
-	return 0;
-}
-
-static int copy_pud(struct trans_pgd_info *info, p4d_t *dst_p4dp,
-		    p4d_t *src_p4dp, unsigned long start,
-		    unsigned long end)
-{
-	pud_t *dst_pudp;
-	pud_t *src_pudp;
-	unsigned long next;
-	unsigned long addr = start;
-
-	if (p4d_none(READ_ONCE(*dst_p4dp))) {
-		dst_pudp = trans_alloc(info);
-		if (!dst_pudp)
-			return -ENOMEM;
-		p4d_populate(NULL, dst_p4dp, dst_pudp);
-	}
-	dst_pudp = pud_offset(dst_p4dp, start);
-
-	src_pudp = pud_offset(src_p4dp, start);
-	do {
-		pud_t pud = READ_ONCE(*src_pudp);
-
-		next = pud_addr_end(addr, end);
-		if (pud_none(pud))
-			continue;
-		if (pud_table(pud)) {
-			if (copy_pmd(info, dst_pudp, src_pudp, addr, next))
-				return -ENOMEM;
-		} else {
-			set_pud(dst_pudp, pud_mkvalid_k(pud_mkwrite_novma(pud)));
-		}
-	} while (dst_pudp++, src_pudp++, addr = next, addr != end);
-
-	return 0;
-}
-
-static int copy_p4d(struct trans_pgd_info *info, pgd_t *dst_pgdp,
-		    pgd_t *src_pgdp, unsigned long start,
-		    unsigned long end)
-{
+struct trans_pgd_ptw_ctx {
+	struct trans_pgd_info *info;
+	pgd_t *dst_pgdp;
 	p4d_t *dst_p4dp;
-	p4d_t *src_p4dp;
-	unsigned long next;
-	unsigned long addr = start;
+	pud_t *dst_pudp;
+	pmd_t *dst_pmdp;
+};
 
-	if (pgd_none(READ_ONCE(*dst_pgdp))) {
-		dst_p4dp = trans_alloc(info);
+static int trans_pgd_ptw_pgd_step(pgd_t *src_pgdp, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	if (pgd_none(READ_ONCE(*src_pgdp)))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static void trans_pgd_ptw_pgd_post(pgd_t *src_pgdp, unsigned long addr,
+				   unsigned long next, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+
+	ctx->dst_pgdp++;
+}
+
+static int trans_pgd_ptw_p4d_enter(pgd_t *src_pgdp, unsigned long addr,
+				   unsigned long end, p4d_t **p4dpp, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+	p4d_t *dst_p4dp;
+
+	if (pgd_none(READ_ONCE(*ctx->dst_pgdp))) {
+		dst_p4dp = trans_alloc(ctx->info);
 		if (!dst_p4dp)
 			return -ENOMEM;
-		pgd_populate(NULL, dst_pgdp, dst_p4dp);
+		pgd_populate(NULL, ctx->dst_pgdp, dst_p4dp);
 	}
-
-	dst_p4dp = p4d_offset(dst_pgdp, start);
-	src_p4dp = p4d_offset(src_pgdp, start);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none(READ_ONCE(*src_p4dp)))
-			continue;
-		if (copy_pud(info, dst_p4dp, src_p4dp, addr, next))
-			return -ENOMEM;
-	} while (dst_p4dp++, src_p4dp++, addr = next, addr != end);
-
-	return 0;
+	ctx->dst_p4dp = p4d_offset(ctx->dst_pgdp, addr);
+	return PTW_DESCEND;
 }
+
+static int trans_pgd_ptw_p4d_step(p4d_t *src_p4dp, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	if (p4d_none(READ_ONCE(*src_p4dp)))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static void trans_pgd_ptw_p4d_post(p4d_t *src_p4dp, unsigned long addr,
+				   unsigned long next, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+
+	ctx->dst_p4dp++;
+}
+
+static int trans_pgd_ptw_pud_enter(p4d_t *src_p4dp, unsigned long addr,
+				   unsigned long end, pud_t **pudpp, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+	pud_t *dst_pudp;
+
+	if (p4d_none(READ_ONCE(*ctx->dst_p4dp))) {
+		dst_pudp = trans_alloc(ctx->info);
+		if (!dst_pudp)
+			return -ENOMEM;
+		p4d_populate(NULL, ctx->dst_p4dp, dst_pudp);
+	}
+	ctx->dst_pudp = pud_offset(ctx->dst_p4dp, addr);
+	return PTW_DESCEND;
+}
+
+static int trans_pgd_ptw_pud_step(pud_t *src_pudp, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+	pud_t pud = READ_ONCE(*src_pudp);
+
+	if (pud_none(pud))
+		return PTW_CONTINUE;
+	if (!pud_table(pud)) {
+		set_pud(ctx->dst_pudp, pud_mkvalid_k(pud_mkwrite_novma(pud)));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void trans_pgd_ptw_pud_post(pud_t *src_pudp, unsigned long addr,
+				   unsigned long next, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+
+	ctx->dst_pudp++;
+}
+
+static int trans_pgd_ptw_pmd_enter(pud_t *src_pudp, unsigned long addr,
+				   unsigned long end, pmd_t **pmdpp, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+	pmd_t *dst_pmdp;
+
+	if (pud_none(READ_ONCE(*ctx->dst_pudp))) {
+		dst_pmdp = trans_alloc(ctx->info);
+		if (!dst_pmdp)
+			return -ENOMEM;
+		pud_populate(NULL, ctx->dst_pudp, dst_pmdp);
+	}
+	ctx->dst_pmdp = pmd_offset(ctx->dst_pudp, addr);
+	return PTW_DESCEND;
+}
+
+static int trans_pgd_ptw_pmd_step(pmd_t *src_pmdp, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+	pmd_t pmd = READ_ONCE(*src_pmdp);
+
+	if (pmd_none(pmd))
+		return PTW_CONTINUE;
+	if (pmd_table(pmd)) {
+		if (copy_pte(ctx->info, ctx->dst_pmdp, src_pmdp, addr, next))
+			return -ENOMEM;
+	} else {
+		set_pmd(ctx->dst_pmdp, pmd_mkvalid_k(pmd_mkwrite_novma(pmd)));
+	}
+	return PTW_DESCEND;
+}
+
+static void trans_pgd_ptw_pmd_post(pmd_t *src_pmdp, unsigned long addr,
+				   unsigned long next, void *data)
+{
+	struct trans_pgd_ptw_ctx *ctx = data;
+
+	ctx->dst_pmdp++;
+}
+
+static const struct ptw_ops trans_pgd_ptw_ops = {
+	.pgd_step	= trans_pgd_ptw_pgd_step,
+	.pgd_post	= trans_pgd_ptw_pgd_post,
+	.p4d_enter	= trans_pgd_ptw_p4d_enter,
+	.p4d_step	= trans_pgd_ptw_p4d_step,
+	.p4d_post	= trans_pgd_ptw_p4d_post,
+	.pud_enter	= trans_pgd_ptw_pud_enter,
+	.pud_step	= trans_pgd_ptw_pud_step,
+	.pud_post	= trans_pgd_ptw_pud_post,
+	.pmd_enter	= trans_pgd_ptw_pmd_enter,
+	.pmd_step	= trans_pgd_ptw_pmd_step,
+	.pmd_post	= trans_pgd_ptw_pmd_post,
+};
 
 static int copy_page_tables(struct trans_pgd_info *info, pgd_t *dst_pgdp,
 			    unsigned long start, unsigned long end)
 {
-	unsigned long next;
-	unsigned long addr = start;
-	pgd_t *src_pgdp = pgd_offset_k(start);
+	struct trans_pgd_ptw_ctx ctx = {
+		.info		= info,
+		.dst_pgdp	= pgd_offset_pgd(dst_pgdp, start),
+	};
 
-	dst_pgdp = pgd_offset_pgd(dst_pgdp, start);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none(READ_ONCE(*src_pgdp)))
-			continue;
-		if (copy_p4d(info, dst_pgdp, src_pgdp, addr, next))
-			return -ENOMEM;
-	} while (dst_pgdp++, src_pgdp++, addr = next, addr != end);
-
-	return 0;
+	if (start >= end)
+		return 0;
+	return ptw_range(pgd_offset_k(start), start, end,
+			 &trans_pgd_ptw_ops, &ctx);
 }
 
 /*

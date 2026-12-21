@@ -93,17 +93,19 @@ static int walk_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
 	return err;
 }
 
-static int walk_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
-			  struct mm_walk *walk)
+static __always_inline int mm_ptw_action_step(enum page_walk_action action)
+{
+	if (action == ACTION_AGAIN)
+		return PTW_AGAIN;
+	if (action == ACTION_CONTINUE)
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static int mm_ptw_pmd_enter(pud_t *pud, unsigned long addr, unsigned long end,
+			    pmd_t **pmdp, void *ctx)
 {
 	pud_t pudval = pudp_get(pud);
-	pmd_t *pmd;
-	unsigned long next;
-	const struct mm_walk_ops *ops = walk->ops;
-	bool has_handler = ops->pte_entry;
-	bool has_install = ops->install_pte;
-	int err = 0;
-	int depth = real_depth(3);
 
 	/*
 	 * For PTE handling, pte_offset_map_lock() takes care of checking
@@ -118,210 +120,217 @@ static int walk_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
 	 * A pertinent example of this is a PUD refault after PUD split -
 	 * we will need to split again or risk accessing invalid memory.
 	 */
-	if (!pud_present(pudval) || pud_leaf(pudval)) {
-		walk->action = ACTION_AGAIN;
-		return 0;
-	}
+	if (!pud_present(pudval) || pud_leaf(pudval))
+		return PTW_AGAIN;
 
-	pmd = pmd_offset(pud, addr);
-	do {
-again:
-		walk->action = ACTION_SUBTREE;
-		next = pmd_addr_end(addr, end);
-		if (pmd_none(*pmd)) {
-			if (has_install)
-				err = __pte_alloc(walk->mm, pmd);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, depth, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
-		}
-
-		/*
-		 * This implies that each ->pmd_entry() handler
-		 * needs to know about pmd_trans_huge() pmds
-		 */
-		if (ops->pmd_entry)
-			err = ops->pmd_entry(pmd, addr, next, walk);
-		if (err)
-			break;
-
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-		if (walk->action == ACTION_CONTINUE)
-			continue;
-
-		if (!has_handler) { /* No handlers for lower page tables. */
-			if (!has_install)
-				continue; /* Nothing to do. */
-			/*
-			 * We are ONLY installing, so avoid unnecessarily
-			 * splitting a present huge page.
-			 */
-			if (pmd_present(*pmd) && pmd_trans_huge(*pmd))
-				continue;
-		}
-
-		if (walk->vma)
-			split_huge_pmd(walk->vma, pmd, addr);
-		else if (pmd_leaf(*pmd) || !pmd_present(*pmd))
-			continue; /* Nothing to do. */
-
-		err = walk_pte_range(pmd, addr, next, walk);
-		if (err)
-			break;
-
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-
-	} while (pmd++, addr = next, addr != end);
-
-	return err;
+	return PTW_DESCEND;
 }
 
-static int walk_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
-			  struct mm_walk *walk)
+static int mm_ptw_pmd_step(pmd_t *pmd, unsigned long addr, unsigned long next,
+			   void *ctx)
 {
-	pud_t *pud;
-	unsigned long next;
+	struct mm_walk *walk = ctx;
+	const struct mm_walk_ops *ops = walk->ops;
+	bool has_handler = ops->pte_entry;
+	bool has_install = ops->install_pte;
+	int err = 0;
+
+	walk->action = ACTION_SUBTREE;
+	if (pmd_none(*pmd)) {
+		if (has_install)
+			err = __pte_alloc(walk->mm, pmd);
+		else if (ops->pte_hole)
+			err = ops->pte_hole(addr, next, real_depth(3), walk);
+		if (err)
+			return ptw_encode_ret(err);
+		if (!has_install)
+			return PTW_CONTINUE;
+	}
+
+	/*
+	 * This implies that each ->pmd_entry() handler
+	 * needs to know about pmd_trans_huge() pmds
+	 */
+	if (ops->pmd_entry)
+		err = ops->pmd_entry(pmd, addr, next, walk);
+	if (err)
+		return ptw_encode_ret(err);
+
+	if (walk->action != ACTION_SUBTREE)
+		return mm_ptw_action_step(walk->action);
+
+	if (!has_handler) { /* No handlers for lower page tables. */
+		if (!has_install)
+			return PTW_CONTINUE; /* Nothing to do. */
+		/*
+		 * We are ONLY installing, so avoid unnecessarily
+		 * splitting a present huge page.
+		 */
+		if (pmd_present(*pmd) && pmd_trans_huge(*pmd))
+			return PTW_CONTINUE;
+	}
+
+	if (walk->vma)
+		split_huge_pmd(walk->vma, pmd, addr);
+	else if (pmd_leaf(*pmd) || !pmd_present(*pmd))
+		return PTW_CONTINUE; /* Nothing to do. */
+
+	return PTW_DESCEND;
+}
+
+static int mm_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+			    unsigned long next, void *ctx)
+{
+	struct mm_walk *walk = ctx;
+	int err;
+
+	err = walk_pte_range(pmd, *addr, next, walk);
+	if (err)
+		return ptw_encode_ret(err);
+
+	if (walk->action == ACTION_AGAIN)
+		return PTW_AGAIN;
+	return PTW_DESCEND;
+}
+
+static int mm_ptw_pud_step(pud_t *pud, unsigned long addr, unsigned long next,
+			   void *ctx)
+{
+	struct mm_walk *walk = ctx;
 	const struct mm_walk_ops *ops = walk->ops;
 	bool has_handler = ops->pmd_entry || ops->pte_entry;
 	bool has_install = ops->install_pte;
 	int err = 0;
-	int depth = real_depth(2);
 
-	pud = pud_offset(p4d, addr);
-	do {
- again:
-		walk->action = ACTION_SUBTREE;
-		next = pud_addr_end(addr, end);
-		if (pud_none(*pud)) {
-			if (has_install)
-				err = __pmd_alloc(walk->mm, pud, addr);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, depth, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
-		}
-
-		if (ops->pud_entry)
-			err = ops->pud_entry(pud, addr, next, walk);
+	walk->action = ACTION_SUBTREE;
+	if (pud_none(*pud)) {
+		if (has_install)
+			err = __pmd_alloc(walk->mm, pud, addr);
+		else if (ops->pte_hole)
+			err = ops->pte_hole(addr, next, real_depth(2), walk);
 		if (err)
-			break;
+			return ptw_encode_ret(err);
+		if (!has_install)
+			return PTW_CONTINUE;
+	}
 
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-		if (walk->action == ACTION_CONTINUE)
-			continue;
+	if (ops->pud_entry)
+		err = ops->pud_entry(pud, addr, next, walk);
+	if (err)
+		return ptw_encode_ret(err);
 
-		if (!has_handler) { /* No handlers for lower page tables. */
-			if (!has_install)
-				continue; /* Nothing to do. */
-			/*
-			 * We are ONLY installing, so avoid unnecessarily
-			 * splitting a present huge page.
-			 */
-			if (pud_present(*pud) && pud_trans_huge(*pud))
-				continue;
-		}
+	if (walk->action != ACTION_SUBTREE)
+		return mm_ptw_action_step(walk->action);
 
-		if (walk->vma)
-			split_huge_pud(walk->vma, pud, addr);
-		else if (pud_leaf(*pud) || !pud_present(*pud))
-			continue; /* Nothing to do. */
+	if (!has_handler) { /* No handlers for lower page tables. */
+		if (!has_install)
+			return PTW_CONTINUE; /* Nothing to do. */
+		/*
+		 * We are ONLY installing, so avoid unnecessarily
+		 * splitting a present huge page.
+		 */
+		if (pud_present(*pud) && pud_trans_huge(*pud))
+			return PTW_CONTINUE;
+	}
 
-		err = walk_pmd_range(pud, addr, next, walk);
-		if (err)
-			break;
+	if (walk->vma)
+		split_huge_pud(walk->vma, pud, addr);
+	else if (pud_leaf(*pud) || !pud_present(*pud))
+		return PTW_CONTINUE; /* Nothing to do. */
 
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-	} while (pud++, addr = next, addr != end);
-
-	return err;
+	return PTW_DESCEND;
 }
 
-static int walk_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
-			  struct mm_walk *walk)
+static int mm_ptw_p4d_step(p4d_t *p4d, unsigned long addr, unsigned long next,
+			   void *ctx)
 {
-	p4d_t *p4d;
-	unsigned long next;
+	struct mm_walk *walk = ctx;
 	const struct mm_walk_ops *ops = walk->ops;
 	bool has_handler = ops->pud_entry || ops->pmd_entry || ops->pte_entry;
 	bool has_install = ops->install_pte;
 	int err = 0;
-	int depth = real_depth(1);
 
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none_or_clear_bad(p4d)) {
-			if (has_install)
-				err = __pud_alloc(walk->mm, p4d, addr);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, depth, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
-		}
-		if (ops->p4d_entry) {
-			err = ops->p4d_entry(p4d, addr, next, walk);
-			if (err)
-				break;
-		}
-		if (has_handler || has_install)
-			err = walk_pud_range(p4d, addr, next, walk);
+	if (p4d_none_or_clear_bad(p4d)) {
+		if (has_install)
+			err = __pud_alloc(walk->mm, p4d, addr);
+		else if (ops->pte_hole)
+			err = ops->pte_hole(addr, next, real_depth(1), walk);
 		if (err)
-			break;
-	} while (p4d++, addr = next, addr != end);
+			return ptw_encode_ret(err);
+		if (!has_install)
+			return PTW_CONTINUE;
+	}
+	if (ops->p4d_entry) {
+		err = ops->p4d_entry(p4d, addr, next, walk);
+		if (err)
+			return ptw_encode_ret(err);
+	}
+	if (!has_handler && !has_install)
+		return PTW_CONTINUE;
 
-	return err;
+	return PTW_DESCEND;
 }
 
-static int walk_pgd_range(unsigned long addr, unsigned long end,
-			  struct mm_walk *walk)
+static int mm_ptw_pgd_step(pgd_t *pgd, unsigned long addr, unsigned long next,
+			   void *ctx)
 {
-	pgd_t *pgd;
-	unsigned long next;
+	struct mm_walk *walk = ctx;
 	const struct mm_walk_ops *ops = walk->ops;
 	bool has_handler = ops->p4d_entry || ops->pud_entry || ops->pmd_entry ||
 		ops->pte_entry;
 	bool has_install = ops->install_pte;
 	int err = 0;
 
+	if (pgd_none_or_clear_bad(pgd)) {
+		if (has_install)
+			err = __p4d_alloc(walk->mm, pgd, addr);
+		else if (ops->pte_hole)
+			err = ops->pte_hole(addr, next, 0, walk);
+		if (err)
+			return ptw_encode_ret(err);
+		if (!has_install)
+			return PTW_CONTINUE;
+	}
+	if (ops->pgd_entry) {
+		err = ops->pgd_entry(pgd, addr, next, walk);
+		if (err)
+			return ptw_encode_ret(err);
+	}
+	if (!has_handler && !has_install)
+		return PTW_CONTINUE;
+
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops mm_ptw_ops = {
+	.pgd_step	= mm_ptw_pgd_step,
+	.p4d_step	= mm_ptw_p4d_step,
+	.pud_step	= mm_ptw_pud_step,
+	.pmd_enter	= mm_ptw_pmd_enter,
+	.pmd_step	= mm_ptw_pmd_step,
+	.pte_range	= mm_ptw_pte_range,
+};
+
+static int walk_pgd_range(unsigned long addr, unsigned long end,
+			  struct mm_walk *walk)
+{
+	pgd_t *pgd;
+	int ret;
+
+	/*
+	 * Ensure walk->action starts in a known state so stale ACTION_AGAIN
+	 * cannot escape across levels.
+	 */
+	walk->action = ACTION_SUBTREE;
+
 	if (walk->pgd)
 		pgd = walk->pgd + pgd_index(addr);
 	else
 		pgd = pgd_offset(walk->mm, addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none_or_clear_bad(pgd)) {
-			if (has_install)
-				err = __p4d_alloc(walk->mm, pgd, addr);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, 0, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
-		}
-		if (ops->pgd_entry) {
-			err = ops->pgd_entry(pgd, addr, next, walk);
-			if (err)
-				break;
-		}
-		if (has_handler || has_install)
-			err = walk_p4d_range(pgd, addr, next, walk);
-		if (err)
-			break;
-	} while (pgd++, addr = next, addr != end);
 
-	return err;
+	ret = ptw_range(pgd, addr, end, &mm_ptw_ops, walk);
+	walk->action = ACTION_SUBTREE;
+	return ret;
 }
 
 #ifdef CONFIG_HUGETLB_PAGE

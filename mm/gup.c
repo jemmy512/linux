@@ -902,101 +902,139 @@ no_page:
 	return no_page_table(vma, flags, address);
 }
 
-static struct page *follow_pmd_mask(struct vm_area_struct *vma,
-		unsigned long address, pud_t *pudp, pud_t pud,
-		unsigned int flags, unsigned long *page_mask)
+struct follow_ptw_ctx {
+	struct vm_area_struct	*vma;
+	unsigned int		flags;
+	unsigned long		*page_mask;
+	struct page		*page;
+};
+
+static int follow_ptw_no_page_table(struct follow_ptw_ctx *ctx,
+				    unsigned long addr)
 {
-	pmd_t *pmd, pmdval;
-	spinlock_t *ptl;
-	struct page *page;
-	struct mm_struct *mm = vma->vm_mm;
-
-	if (unlikely(pud_bad(pud)))
-		return no_page_table(vma, flags, address);
-
-	pmd = pmd_offset(pudp, address);
-	pmdval = pmdp_get_lockless(pmd);
-	if (pmd_none(pmdval))
-		return no_page_table(vma, flags, address);
-	if (!pmd_present(pmdval))
-		return no_page_table(vma, flags, address);
-	if (likely(!pmd_leaf(pmdval)))
-		return follow_page_pte(vma, address, pmd, flags);
-
-	if (pmd_protnone(pmdval) && !gup_can_follow_protnone(vma, flags))
-		return no_page_table(vma, flags, address);
-
-	ptl = pmd_lock(mm, pmd);
-	pmdval = *pmd;
-	if (unlikely(!pmd_present(pmdval))) {
-		spin_unlock(ptl);
-		return no_page_table(vma, flags, address);
-	}
-	if (unlikely(!pmd_leaf(pmdval))) {
-		spin_unlock(ptl);
-		return follow_page_pte(vma, address, pmd, flags);
-	}
-	if (pmd_trans_huge(pmdval) && (flags & FOLL_SPLIT_PMD)) {
-		spin_unlock(ptl);
-		split_huge_pmd(vma, pmd, address);
-		/* If pmd was left empty, stuff a page table in there quickly */
-		return pte_alloc(mm, pmd) ? ERR_PTR(-ENOMEM) :
-			follow_page_pte(vma, address, pmd, flags);
-	}
-	page = follow_huge_pmd(vma, address, pmd, flags, page_mask);
-	spin_unlock(ptl);
-	return page;
+	ctx->page = no_page_table(ctx->vma, ctx->flags, addr);
+	return PTW_STOP;
 }
 
-static struct page *follow_pud_mask(struct vm_area_struct *vma,
-				    unsigned long address, p4d_t *p4dp,
-				    unsigned int flags,
-				    unsigned long *page_mask)
+static int follow_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	pud_t *pudp, pud;
-	spinlock_t *ptl;
-	struct page *page;
-	struct mm_struct *mm = vma->vm_mm;
+	struct follow_ptw_ctx *ctx = data;
 
-	pudp = pud_offset(p4dp, address);
+	if (pgd_none(*pgd) || unlikely(pgd_bad(*pgd)))
+		return follow_ptw_no_page_table(ctx, addr);
+	return PTW_DESCEND;
+}
+
+static int follow_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct follow_ptw_ctx *ctx = data;
+	p4d_t p4d = p4dp_get(p4dp);
+
+	BUILD_BUG_ON(p4d_leaf(p4d));
+	if (!p4d_present(p4d) || p4d_bad(p4d))
+		return follow_ptw_no_page_table(ctx, addr);
+	return PTW_DESCEND;
+}
+
+static int follow_ptw_pud_step(pud_t *pudp, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct follow_ptw_ctx *ctx = data;
+	struct vm_area_struct *vma = ctx->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	spinlock_t *ptl;
+	pud_t pud;
+
 	pud = pudp_get(pudp);
 	if (!pud_present(pud))
-		return no_page_table(vma, flags, address);
-	if (!pud_leaf(pud))
-		return follow_pmd_mask(vma, address, pudp, pud, flags, page_mask);
+		return follow_ptw_no_page_table(ctx, addr);
+	if (!pud_leaf(pud)) {
+		if (unlikely(pud_bad(pud)))
+			return follow_ptw_no_page_table(ctx, addr);
+		return PTW_DESCEND;
+	}
 
 	ptl = pud_lock(mm, pudp);
 	pud = *pudp;
 	if (unlikely(!pud_present(pud))) {
 		spin_unlock(ptl);
-		return no_page_table(vma, flags, address);
+		return follow_ptw_no_page_table(ctx, addr);
 	}
 	if (unlikely(!pud_leaf(pud))) {
 		spin_unlock(ptl);
-		return follow_pmd_mask(vma, address, pudp, pud, flags, page_mask);
+		if (unlikely(pud_bad(pud)))
+			return follow_ptw_no_page_table(ctx, addr);
+		return PTW_DESCEND;
 	}
 
-	page = follow_huge_pud(vma, address, pudp, flags, page_mask);
+	ctx->page = follow_huge_pud(vma, addr, pudp, ctx->flags,
+				    ctx->page_mask);
 	spin_unlock(ptl);
-	return page;
+	return PTW_STOP;
 }
 
-static struct page *follow_p4d_mask(struct vm_area_struct *vma,
-				    unsigned long address, pgd_t *pgdp,
-				    unsigned int flags,
-				    unsigned long *page_mask)
+static int follow_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	p4d_t *p4dp, p4d;
+	struct follow_ptw_ctx *ctx = data;
+	struct vm_area_struct *vma = ctx->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	spinlock_t *ptl;
+	pmd_t pmdval;
 
-	p4dp = p4d_offset(pgdp, address);
-	p4d = p4dp_get(p4dp);
-	BUILD_BUG_ON(p4d_leaf(p4d));
+	pmdval = pmdp_get_lockless(pmd);
+	if (pmd_none(pmdval) || !pmd_present(pmdval))
+		return follow_ptw_no_page_table(ctx, addr);
+	if (likely(!pmd_leaf(pmdval)))
+		return PTW_DESCEND;
 
-	if (!p4d_present(p4d) || p4d_bad(p4d))
-		return no_page_table(vma, flags, address);
+	if (pmd_protnone(pmdval) && !gup_can_follow_protnone(vma, ctx->flags))
+		return follow_ptw_no_page_table(ctx, addr);
 
-	return follow_pud_mask(vma, address, p4dp, flags, page_mask);
+	ptl = pmd_lock(mm, pmd);
+	pmdval = *pmd;
+	if (unlikely(!pmd_present(pmdval))) {
+		spin_unlock(ptl);
+		return follow_ptw_no_page_table(ctx, addr);
+	}
+	if (unlikely(!pmd_leaf(pmdval))) {
+		spin_unlock(ptl);
+		return PTW_DESCEND;
+	}
+	if (pmd_trans_huge(pmdval) && (ctx->flags & FOLL_SPLIT_PMD)) {
+		spin_unlock(ptl);
+		split_huge_pmd(vma, pmd, addr);
+		/* If pmd was left empty, stuff a page table in there quickly */
+		if (pte_alloc(mm, pmd)) {
+			ctx->page = ERR_PTR(-ENOMEM);
+			return PTW_STOP;
+		}
+		return PTW_DESCEND;
+	}
+
+	ctx->page = follow_huge_pmd(vma, addr, pmd, ctx->flags, ctx->page_mask);
+	spin_unlock(ptl);
+	return PTW_STOP;
 }
+
+static int follow_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+				unsigned long next, void *data)
+{
+	struct follow_ptw_ctx *ctx = data;
+
+	ctx->page = follow_page_pte(ctx->vma, *addr, pmd, ctx->flags);
+	return PTW_STOP;
+}
+
+static const struct ptw_ops follow_ptw_ops = {
+	.pgd_step	= follow_ptw_pgd_step,
+	.p4d_step	= follow_ptw_p4d_step,
+	.pud_step	= follow_ptw_pud_step,
+	.pmd_step	= follow_ptw_pmd_step,
+	.pte_range	= follow_ptw_pte_range,
+};
 
 /**
  * follow_page_mask - look up a page descriptor from a user-virtual address
@@ -1022,23 +1060,21 @@ static struct page *follow_page_mask(struct vm_area_struct *vma,
 			      unsigned long address, unsigned int flags,
 			      unsigned long *page_mask)
 {
-	pgd_t *pgd;
-	struct mm_struct *mm = vma->vm_mm;
-	struct page *page;
+	struct follow_ptw_ctx ctx = {
+		.vma		= vma,
+		.flags		= flags,
+		.page_mask	= page_mask,
+	};
 
 	vma_pgtable_walk_begin(vma);
 
 	*page_mask = 0;
-	pgd = pgd_offset(mm, address);
-
-	if (pgd_none(*pgd) || unlikely(pgd_bad(*pgd)))
-		page = no_page_table(vma, flags, address);
-	else
-		page = follow_p4d_mask(vma, address, pgd, flags, page_mask);
+	ptw_range(pgd_offset(vma->vm_mm, address), address, address + 1,
+		  &follow_ptw_ops, &ctx);
 
 	vma_pgtable_walk_end(vma);
 
-	return page;
+	return ctx.page;
 }
 
 static int get_gate_page(struct mm_struct *mm, unsigned long address,
@@ -3036,115 +3072,151 @@ static unsigned long gup_fast_pud_leaf(pud_t orig, pud_t *pudp,
 	return nr_pages;
 }
 
-static unsigned long gup_fast_pmd_range(pud_t *pudp, pud_t pud,
-		unsigned long addr, unsigned long end,
-		unsigned int flags, struct page **pages)
+struct gup_fast_ptw_ctx {
+	struct page **pages;
+	unsigned long nr_pages;
+	unsigned int flags;
+	pgd_t pgd;
+	p4d_t p4d;
+	pud_t pud;
+	pmd_t pmd;
+};
+
+static int gup_fast_ptw_pgd_step(pgd_t *pgdp, unsigned long addr,
+				 unsigned long next, void *data)
 {
-	unsigned long next, nr_pages = 0, chunk_nr_pages;
-	pmd_t *pmdp;
+	struct gup_fast_ptw_ctx *ctx = data;
+	pgd_t pgd = pgdp_get(pgdp);
 
-	pmdp = pmd_offset_lockless(pudp, pud, addr);
-	do {
-		pmd_t pmd = pmdp_get_lockless(pmdp);
-
-		next = pmd_addr_end(addr, end);
-		if (!pmd_present(pmd))
-			break;
-
-		if (unlikely(pmd_leaf(pmd))) {
-			chunk_nr_pages = gup_fast_pmd_leaf(pmd, pmdp, addr,
-							   next, flags,
-							   &pages[nr_pages]);
-
-		} else
-			chunk_nr_pages = gup_fast_pte_range(pmd, pmdp, addr,
-							    next, flags,
-							    &pages[nr_pages]);
-		nr_pages += chunk_nr_pages;
-		if (chunk_nr_pages != (next - addr) >> PAGE_SHIFT)
-			break;
-	} while (pmdp++, addr = next, addr != end);
-
-	return nr_pages;
+	if (pgd_none(pgd))
+		return PTW_STOP;
+	BUILD_BUG_ON(pgd_leaf(pgd));
+	ctx->pgd = pgd;
+	return PTW_DESCEND;
 }
 
-static unsigned long gup_fast_pud_range(p4d_t *p4dp, p4d_t p4d,
-		unsigned long addr, unsigned long end,
-		unsigned int flags, struct page **pages)
+static int gup_fast_ptw_p4d_enter(pgd_t *pgdp, unsigned long addr,
+				  unsigned long end, p4d_t **p4dpp, void *data)
 {
-	unsigned long next, nr_pages = 0, chunk_nr_pages;
-	pud_t *pudp;
+	struct gup_fast_ptw_ctx *ctx = data;
 
-	pudp = pud_offset_lockless(p4dp, p4d, addr);
-	do {
-		pud_t pud = pudp_get(pudp);
-
-		next = pud_addr_end(addr, end);
-		if (unlikely(!pud_present(pud)))
-			break;
-		if (unlikely(pud_leaf(pud)))
-			chunk_nr_pages = gup_fast_pud_leaf(pud, pudp, addr,
-							   next, flags,
-							   &pages[nr_pages]);
-		else
-			chunk_nr_pages = gup_fast_pmd_range(pudp, pud, addr,
-							    next, flags,
-							    &pages[nr_pages]);
-		nr_pages += chunk_nr_pages;
-		if (chunk_nr_pages != (next - addr) >> PAGE_SHIFT)
-			break;
-	} while (pudp++, addr = next, addr != end);
-
-	return nr_pages;
+	*p4dpp = p4d_offset_lockless(pgdp, ctx->pgd, addr);
+	return PTW_DESCEND;
 }
 
-static unsigned long gup_fast_p4d_range(pgd_t *pgdp, pgd_t pgd, unsigned long addr,
-		unsigned long end, unsigned int flags, struct page **pages)
+static int gup_fast_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+				 unsigned long next, void *data)
 {
-	unsigned long next, nr_pages = 0, chunk_nr_pages;
-	p4d_t *p4dp;
+	struct gup_fast_ptw_ctx *ctx = data;
+	p4d_t p4d = p4dp_get(p4dp);
 
-	p4dp = p4d_offset_lockless(pgdp, pgd, addr);
-	do {
-		p4d_t p4d = p4dp_get(p4dp);
-
-		next = p4d_addr_end(addr, end);
-		if (!p4d_present(p4d))
-			break;
-		BUILD_BUG_ON(p4d_leaf(p4d));
-		chunk_nr_pages = gup_fast_pud_range(p4dp, p4d, addr, next,
-						    flags, &pages[nr_pages]);
-		nr_pages += chunk_nr_pages;
-		if (chunk_nr_pages != (next - addr) >> PAGE_SHIFT)
-			break;
-	} while (p4dp++, addr = next, addr != end);
-
-	return nr_pages;
+	if (!p4d_present(p4d))
+		return PTW_STOP;
+	BUILD_BUG_ON(p4d_leaf(p4d));
+	ctx->p4d = p4d;
+	return PTW_DESCEND;
 }
+
+static int gup_fast_ptw_pud_enter(p4d_t *p4dp, unsigned long addr,
+				  unsigned long end, pud_t **pudpp, void *data)
+{
+	struct gup_fast_ptw_ctx *ctx = data;
+
+	*pudpp = pud_offset_lockless(p4dp, ctx->p4d, addr);
+	return PTW_DESCEND;
+}
+
+static int gup_fast_ptw_pud_step(pud_t *pudp, unsigned long addr,
+				 unsigned long next, void *data)
+{
+	struct gup_fast_ptw_ctx *ctx = data;
+	pud_t pud = pudp_get(pudp);
+	unsigned long chunk_nr_pages;
+
+	if (unlikely(!pud_present(pud)))
+		return PTW_STOP;
+	if (unlikely(pud_leaf(pud))) {
+		chunk_nr_pages = gup_fast_pud_leaf(pud, pudp, addr, next,
+						   ctx->flags,
+						   &ctx->pages[ctx->nr_pages]);
+		ctx->nr_pages += chunk_nr_pages;
+		if (chunk_nr_pages != (next - addr) >> PAGE_SHIFT)
+			return PTW_STOP;
+		return PTW_CONTINUE;
+	}
+	ctx->pud = pud;
+	return PTW_DESCEND;
+}
+
+static int gup_fast_ptw_pmd_enter(pud_t *pudp, unsigned long addr,
+				  unsigned long end, pmd_t **pmdpp, void *data)
+{
+	struct gup_fast_ptw_ctx *ctx = data;
+
+	*pmdpp = pmd_offset_lockless(pudp, ctx->pud, addr);
+	return PTW_DESCEND;
+}
+
+static int gup_fast_ptw_pmd_step(pmd_t *pmdp, unsigned long addr,
+				 unsigned long next, void *data)
+{
+	struct gup_fast_ptw_ctx *ctx = data;
+	pmd_t pmd = pmdp_get_lockless(pmdp);
+	unsigned long chunk_nr_pages;
+
+	if (!pmd_present(pmd))
+		return PTW_STOP;
+	if (unlikely(pmd_leaf(pmd))) {
+		chunk_nr_pages = gup_fast_pmd_leaf(pmd, pmdp, addr, next,
+						   ctx->flags,
+						   &ctx->pages[ctx->nr_pages]);
+		ctx->nr_pages += chunk_nr_pages;
+		if (chunk_nr_pages != (next - addr) >> PAGE_SHIFT)
+			return PTW_STOP;
+		return PTW_CONTINUE;
+	}
+	ctx->pmd = pmd;
+	return PTW_DESCEND;
+}
+
+static int gup_fast_ptw_pte_range(pmd_t *pmdp, unsigned long *addr,
+				  unsigned long next, void *data)
+{
+	struct gup_fast_ptw_ctx *ctx = data;
+	unsigned long chunk_nr_pages;
+
+	chunk_nr_pages = gup_fast_pte_range(ctx->pmd, pmdp, *addr, next,
+					    ctx->flags,
+					    &ctx->pages[ctx->nr_pages]);
+	ctx->nr_pages += chunk_nr_pages;
+	if (chunk_nr_pages != (next - *addr) >> PAGE_SHIFT)
+		return PTW_STOP;
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops gup_fast_ptw_ops = {
+	.pgd_step	= gup_fast_ptw_pgd_step,
+	.p4d_enter	= gup_fast_ptw_p4d_enter,
+	.p4d_step	= gup_fast_ptw_p4d_step,
+	.pud_enter	= gup_fast_ptw_pud_enter,
+	.pud_step	= gup_fast_ptw_pud_step,
+	.pmd_enter	= gup_fast_ptw_pmd_enter,
+	.pmd_step	= gup_fast_ptw_pmd_step,
+	.pte_range	= gup_fast_ptw_pte_range,
+};
 
 static unsigned long gup_fast_pgd_range(unsigned long addr,
 		unsigned long end, unsigned int flags,
 		struct page **pages)
 {
-	unsigned long next, nr_pages = 0, chunk_nr_pages;
-	pgd_t *pgdp;
+	struct gup_fast_ptw_ctx ctx = {
+		.pages	= pages,
+		.flags	= flags,
+	};
 
-	pgdp = pgd_offset(current->mm, addr);
-	do {
-		pgd_t pgd = pgdp_get(pgdp);
-
-		next = pgd_addr_end(addr, end);
-		if (pgd_none(pgd))
-			break;
-		BUILD_BUG_ON(pgd_leaf(pgd));
-		chunk_nr_pages = gup_fast_p4d_range(pgdp, pgd, addr, next,
-						    flags, &pages[nr_pages]);
-		nr_pages += chunk_nr_pages;
-		if (chunk_nr_pages != (next - addr) >> PAGE_SHIFT)
-			break;
-	} while (pgdp++, addr = next, addr != end);
-
-	return nr_pages;
+	ptw_range(pgd_offset(current->mm, addr), addr, end,
+		  &gup_fast_ptw_ops, &ctx);
+	return ctx.nr_pages;
 }
 #else
 static inline unsigned long gup_fast_pgd_range(unsigned long addr,

@@ -501,186 +501,226 @@ pgtable_populate_needed(struct vm_area_struct *vma, unsigned long cp_flags)
 		err;							\
 	})
 
-static inline long change_pmd_range(struct mmu_gather *tlb,
-		struct vm_area_struct *vma, pud_t *pud, unsigned long addr,
-		unsigned long end, pgprot_t newprot, unsigned long cp_flags)
+struct change_ptw_ctx {
+	struct mmu_gather *tlb;
+	struct vm_area_struct *vma;
+	pgprot_t newprot;
+	unsigned long cp_flags;
+	long pages;
+	unsigned long pud_end;
+	struct mmu_notifier_range pud_range;
+	unsigned long nr_huge_updates;
+};
+
+static int change_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+			       unsigned long next, void *data)
 {
-	pmd_t *pmd;
-	unsigned long next;
-	long pages = 0;
-	unsigned long nr_huge_updates = 0;
+	struct change_ptw_ctx *ctx = data;
+	int ret;
 
-	pmd = pmd_offset(pud, addr);
-	do {
-		long ret;
-		pmd_t _pmd;
-again:
-		next = pmd_addr_end(addr, end);
+	ret = change_prepare(ctx->vma, pgd, p4d, addr, ctx->cp_flags);
+	if (ret) {
+		ctx->pages = ret;
+		return PTW_STOP;
+	}
+	if (pgd_none_or_clear_bad(pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
 
-		ret = change_pmd_prepare(vma, pmd, cp_flags);
-		if (ret) {
-			pages = ret;
-			break;
+static int change_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct change_ptw_ctx *ctx = data;
+	int ret;
+
+	ret = change_prepare(ctx->vma, p4d, pud, addr, ctx->cp_flags);
+	if (ret)
+		return ret;
+	if (p4d_none_or_clear_bad(p4d))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static int change_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+				unsigned long end, pud_t **pudp, void *data)
+{
+	struct change_ptw_ctx *ctx = data;
+
+	ctx->pud_range.start = 0;
+	ctx->pud_end = end;
+	return PTW_DESCEND;
+}
+
+static int change_ptw_pud_step(pud_t *pudp, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct change_ptw_ctx *ctx = data;
+	pud_t pud;
+	long ret;
+
+	ret = change_prepare(ctx->vma, pudp, pmd, addr, ctx->cp_flags);
+	if (ret)
+		return ret;
+
+	pud = pudp_get(pudp);
+	if (pud_none(pud))
+		return PTW_CONTINUE;
+
+	if (!ctx->pud_range.start) {
+		mmu_notifier_range_init(&ctx->pud_range,
+					MMU_NOTIFY_PROTECTION_VMA, 0,
+					ctx->vma->vm_mm, addr, ctx->pud_end);
+		mmu_notifier_invalidate_range_start(&ctx->pud_range);
+	}
+
+	if (pud_leaf(pud)) {
+		if ((next - addr != PUD_SIZE) ||
+		    pgtable_split_needed(ctx->vma, ctx->cp_flags)) {
+			__split_huge_pud(ctx->vma, pudp, addr);
+			return PTW_AGAIN;
 		}
+		ret = change_huge_pud(ctx->tlb, ctx->vma, pudp, addr,
+				      ctx->newprot, ctx->cp_flags);
+		if (ret == 0)
+			return PTW_AGAIN;
+		/* huge pud was handled */
+		if (ret == HPAGE_PUD_NR)
+			ctx->pages += HPAGE_PUD_NR;
+		return PTW_CONTINUE;
+	}
 
-		if (pmd_none(*pmd))
-			goto next;
+	return PTW_DESCEND;
+}
 
-		_pmd = pmdp_get_lockless(pmd);
-		if (pmd_is_huge(_pmd)) {
-			if ((next - addr != HPAGE_PMD_SIZE) ||
-			    pgtable_split_needed(vma, cp_flags)) {
-				__split_huge_pmd(vma, pmd, addr, false);
-				/*
-				 * For file-backed, the pmd could have been
-				 * cleared; make sure pmd populated if
-				 * necessary, then fall-through to pte level.
-				 */
-				ret = change_pmd_prepare(vma, pmd, cp_flags);
-				if (ret) {
-					pages = ret;
-					break;
+static void change_ptw_pud_exit(p4d_t *p4d, unsigned long start,
+				unsigned long end, void *data)
+{
+	struct change_ptw_ctx *ctx = data;
+
+	if (ctx->pud_range.start)
+		mmu_notifier_invalidate_range_end(&ctx->pud_range);
+}
+
+static int change_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+				unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct change_ptw_ctx *ctx = data;
+
+	ctx->nr_huge_updates = 0;
+	return PTW_DESCEND;
+}
+
+static int change_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+			       unsigned long next, void *data)
+{
+	struct change_ptw_ctx *ctx = data;
+	pmd_t _pmd;
+	long ret;
+
+	ret = change_pmd_prepare(ctx->vma, pmd, ctx->cp_flags);
+	if (ret)
+		return ret;
+
+	if (pmd_none(*pmd))
+		return PTW_CONTINUE;
+
+	_pmd = pmdp_get_lockless(pmd);
+	if (pmd_is_huge(_pmd)) {
+		if ((next - addr != HPAGE_PMD_SIZE) ||
+		    pgtable_split_needed(ctx->vma, ctx->cp_flags)) {
+			__split_huge_pmd(ctx->vma, pmd, addr, false);
+			/*
+			 * For file-backed, the pmd could have been
+			 * cleared; make sure pmd populated if
+			 * necessary, then fall-through to pte level.
+			 */
+			ret = change_pmd_prepare(ctx->vma, pmd, ctx->cp_flags);
+			if (ret)
+				return ret;
+		} else {
+			ret = change_huge_pmd(ctx->tlb, ctx->vma, pmd, addr,
+					      ctx->newprot, ctx->cp_flags);
+			if (ret) {
+				if (ret == HPAGE_PMD_NR) {
+					ctx->pages += HPAGE_PMD_NR;
+					ctx->nr_huge_updates++;
 				}
-			} else {
-				ret = change_huge_pmd(tlb, vma, pmd,
-						addr, newprot, cp_flags);
-				if (ret) {
-					if (ret == HPAGE_PMD_NR) {
-						pages += HPAGE_PMD_NR;
-						nr_huge_updates++;
-					}
 
-					/* huge pmd was handled */
-					goto next;
-				}
-			}
-			/* fall through, the trans huge pmd just split */
-		}
-
-		ret = change_pte_range(tlb, vma, pmd, addr, next, newprot,
-				       cp_flags);
-		if (ret < 0)
-			goto again;
-		pages += ret;
-next:
-		cond_resched();
-	} while (pmd++, addr = next, addr != end);
-
-	if (nr_huge_updates)
-		count_vm_numa_events(NUMA_HUGE_PTE_UPDATES, nr_huge_updates);
-	return pages;
-}
-
-static inline long change_pud_range(struct mmu_gather *tlb,
-		struct vm_area_struct *vma, p4d_t *p4d, unsigned long addr,
-		unsigned long end, pgprot_t newprot, unsigned long cp_flags)
-{
-	struct mmu_notifier_range range;
-	pud_t *pudp, pud;
-	unsigned long next;
-	long pages = 0, ret;
-
-	range.start = 0;
-
-	pudp = pud_offset(p4d, addr);
-	do {
-again:
-		next = pud_addr_end(addr, end);
-		ret = change_prepare(vma, pudp, pmd, addr, cp_flags);
-		if (ret) {
-			pages = ret;
-			break;
-		}
-
-		pud = pudp_get(pudp);
-		if (pud_none(pud))
-			continue;
-
-		if (!range.start) {
-			mmu_notifier_range_init(&range,
-						MMU_NOTIFY_PROTECTION_VMA, 0,
-						vma->vm_mm, addr, end);
-			mmu_notifier_invalidate_range_start(&range);
-		}
-
-		if (pud_leaf(pud)) {
-			if ((next - addr != PUD_SIZE) ||
-			    pgtable_split_needed(vma, cp_flags)) {
-				__split_huge_pud(vma, pudp, addr);
-				goto again;
-			} else {
-				ret = change_huge_pud(tlb, vma, pudp,
-						      addr, newprot, cp_flags);
-				if (ret == 0)
-					goto again;
-				/* huge pud was handled */
-				if (ret == HPAGE_PUD_NR)
-					pages += HPAGE_PUD_NR;
-				continue;
+				/* huge pmd was handled */
+				return PTW_CONTINUE;
 			}
 		}
+		/* fall through, the trans huge pmd just split */
+	}
 
-		pages += change_pmd_range(tlb, vma, pudp, addr, next, newprot,
-					  cp_flags);
-	} while (pudp++, addr = next, addr != end);
-
-	if (range.start)
-		mmu_notifier_invalidate_range_end(&range);
-
-	return pages;
+	return PTW_DESCEND;
 }
 
-static inline long change_p4d_range(struct mmu_gather *tlb,
-		struct vm_area_struct *vma, pgd_t *pgd, unsigned long addr,
-		unsigned long end, pgprot_t newprot, unsigned long cp_flags)
+static int change_ptw_pte_range(pmd_t *pmd, unsigned long *addr,
+				unsigned long next, void *data)
 {
-	p4d_t *p4d;
-	unsigned long next;
-	long pages = 0, ret;
+	struct change_ptw_ctx *ctx = data;
+	long ret;
 
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		ret = change_prepare(vma, p4d, pud, addr, cp_flags);
-		if (ret)
-			return ret;
-		if (p4d_none_or_clear_bad(p4d))
-			continue;
-		pages += change_pud_range(tlb, vma, p4d, addr, next, newprot,
-					  cp_flags);
-	} while (p4d++, addr = next, addr != end);
-
-	return pages;
+	ret = change_pte_range(ctx->tlb, ctx->vma, pmd, *addr, next,
+			       ctx->newprot, ctx->cp_flags);
+	if (ret < 0)
+		return PTW_AGAIN;
+	ctx->pages += ret;
+	return PTW_DESCEND;
 }
+
+static void change_ptw_pmd_post(pmd_t *pmd, unsigned long addr,
+				unsigned long next, void *data)
+{
+	cond_resched();
+}
+
+static void change_ptw_pmd_exit(pud_t *pud, unsigned long start,
+				unsigned long end, void *data)
+{
+	struct change_ptw_ctx *ctx = data;
+
+	if (ctx->nr_huge_updates)
+		count_vm_numa_events(NUMA_HUGE_PTE_UPDATES,
+				     ctx->nr_huge_updates);
+}
+
+static const struct ptw_ops change_ptw_ops = {
+	.pgd_step	= change_ptw_pgd_step,
+	.p4d_step	= change_ptw_p4d_step,
+	.pud_enter	= change_ptw_pud_enter,
+	.pud_step	= change_ptw_pud_step,
+	.pud_exit	= change_ptw_pud_exit,
+	.pmd_enter	= change_ptw_pmd_enter,
+	.pmd_step	= change_ptw_pmd_step,
+	.pte_range	= change_ptw_pte_range,
+	.pmd_post	= change_ptw_pmd_post,
+	.pmd_exit	= change_ptw_pmd_exit,
+};
 
 static long change_protection_range(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, unsigned long addr,
 		unsigned long end, pgprot_t newprot, unsigned long cp_flags)
 {
-	struct mm_struct *mm = vma->vm_mm;
-	pgd_t *pgd;
-	unsigned long next;
-	long pages = 0, ret;
+	struct change_ptw_ctx ctx = {
+		.tlb		= tlb,
+		.vma		= vma,
+		.newprot	= newprot,
+		.cp_flags	= cp_flags,
+	};
+	int err;
 
 	BUG_ON(addr >= end);
-	pgd = pgd_offset(mm, addr);
 	tlb_start_vma(tlb, vma);
-	do {
-		next = pgd_addr_end(addr, end);
-		ret = change_prepare(vma, pgd, p4d, addr, cp_flags);
-		if (ret) {
-			pages = ret;
-			break;
-		}
-		if (pgd_none_or_clear_bad(pgd))
-			continue;
-		pages += change_p4d_range(tlb, vma, pgd, addr, next, newprot,
-					  cp_flags);
-	} while (pgd++, addr = next, addr != end);
-
+	err = ptw_range(pgd_offset(vma->vm_mm, addr), addr, end,
+			&change_ptw_ops, &ctx);
+	if (err)
+		ctx.pages += err;
 	tlb_end_vma(tlb, vma);
 
-	return pages;
+	return ctx.pages;
 }
 
 long change_protection(struct mmu_gather *tlb,

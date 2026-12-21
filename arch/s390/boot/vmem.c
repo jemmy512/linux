@@ -2,6 +2,7 @@
 #define boot_fmt(fmt) "vmem: " fmt
 #include <linux/cpufeature.h>
 #include <linux/sched/task.h>
+#include <linux/pagewalk.h>
 #include <linux/pgtable.h>
 #include <linux/kasan.h>
 #include <asm/page-states.h>
@@ -352,97 +353,152 @@ static void pgtable_pte_populate(pmd_t *pmd, unsigned long addr, unsigned long e
 		update_page_count(PG_DIRECT_MAP_4K, pages);
 }
 
-static void pgtable_pmd_populate(pud_t *pud, unsigned long addr, unsigned long end,
-				 enum populate_mode mode)
+struct s390_boot_ptw_ctx {
+	enum populate_mode mode;
+	unsigned long pud_pages;
+	unsigned long pmd_pages;
+};
+
+static int s390_boot_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+				  unsigned long next, void *data)
 {
-	unsigned long pa, next, pages = 0;
-	pmd_t *pmd, entry, large_entry;
-	pte_t *pte;
-
-	pmd = pmd_offset(pud, addr);
-	for (; addr < end; addr = next, pmd++) {
-		next = pmd_addr_end(addr, end);
-		entry = pmdp_get(pmd);
-		if (pmd_none(entry)) {
-			if (kasan_pmd_populate_zero_shadow(pmd, addr, next, mode))
-				continue;
-			pa = try_get_large_pmd_pa(pmd, addr, next, mode);
-			if (pa != INVALID_PHYS_ADDR) {
-				large_entry = __pmd(pa);
-				large_entry = set_pmd_bit(large_entry, SEGMENT_KERNEL);
-				set_pmd(pmd, large_entry);
-				pages++;
-				continue;
-			}
-			pte = boot_pte_alloc();
-			pmd_populate(&init_mm, pmd, pte);
-		} else if (pmd_leaf(entry)) {
-			continue;
-		}
-		pgtable_pte_populate(pmd, addr, next, mode);
-	}
-	if (mode == POPULATE_IDENTITY)
-		update_page_count(PG_DIRECT_MAP_1M, pages);
-}
-
-static void pgtable_pud_populate(p4d_t *p4d, unsigned long addr, unsigned long end,
-				 enum populate_mode mode)
-{
-	unsigned long pa, next, pages = 0;
-	pud_t *pud, entry, large_entry;
-	pmd_t *pmd;
-
-	pud = pud_offset(p4d, addr);
-	for (; addr < end; addr = next, pud++) {
-		next = pud_addr_end(addr, end);
-		entry = pudp_get(pud);
-		if (pud_none(entry)) {
-			if (kasan_pud_populate_zero_shadow(pud, addr, next, mode))
-				continue;
-			pa = try_get_large_pud_pa(pud, addr, next, mode);
-			if (pa != INVALID_PHYS_ADDR) {
-				large_entry = __pud(pa);
-				large_entry = set_pud_bit(large_entry, REGION3_KERNEL);
-				set_pud(pud, large_entry);
-				pages++;
-				continue;
-			}
-			pmd = boot_crst_alloc(_SEGMENT_ENTRY_EMPTY);
-			pud_populate(&init_mm, pud, pmd);
-		} else if (pud_leaf(entry)) {
-			continue;
-		}
-		pgtable_pmd_populate(pud, addr, next, mode);
-	}
-	if (mode == POPULATE_IDENTITY)
-		update_page_count(PG_DIRECT_MAP_2G, pages);
-}
-
-static void pgtable_p4d_populate(pgd_t *pgd, unsigned long addr, unsigned long end,
-				 enum populate_mode mode)
-{
-	unsigned long next;
+	struct s390_boot_ptw_ctx *ctx = data;
 	p4d_t *p4d;
+
+	if (pgd_none(pgdp_get(pgd))) {
+		if (kasan_pgd_populate_zero_shadow(pgd, addr, next, ctx->mode))
+			return PTW_CONTINUE;
+		p4d = boot_crst_alloc(_REGION2_ENTRY_EMPTY);
+		pgd_populate(&init_mm, pgd, p4d);
+	}
+#ifdef CONFIG_KASAN
+	if (ctx->mode == POPULATE_KASAN_SHALLOW)
+		return PTW_CONTINUE;
+#endif
+	return PTW_DESCEND;
+}
+
+static int s390_boot_ptw_p4d_step(p4d_t *p4d, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct s390_boot_ptw_ctx *ctx = data;
 	pud_t *pud;
 
-	p4d = p4d_offset(pgd, addr);
-	for (; addr < end; addr = next, p4d++) {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none(p4dp_get(p4d))) {
-			if (kasan_p4d_populate_zero_shadow(p4d, addr, next, mode))
-				continue;
-			pud = boot_crst_alloc(_REGION3_ENTRY_EMPTY);
-			p4d_populate(&init_mm, p4d, pud);
-		}
-		pgtable_pud_populate(p4d, addr, next, mode);
+	if (p4d_none(p4dp_get(p4d))) {
+		if (kasan_p4d_populate_zero_shadow(p4d, addr, next, ctx->mode))
+			return PTW_CONTINUE;
+		pud = boot_crst_alloc(_REGION3_ENTRY_EMPTY);
+		p4d_populate(&init_mm, p4d, pud);
 	}
+	return PTW_DESCEND;
+}
+
+static int s390_boot_ptw_pud_enter(p4d_t *p4d, unsigned long addr,
+				   unsigned long end, pud_t **pudp, void *data)
+{
+	struct s390_boot_ptw_ctx *ctx = data;
+
+	ctx->pud_pages = 0;
+	return PTW_DESCEND;
+}
+
+static int s390_boot_ptw_pud_step(pud_t *pud, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct s390_boot_ptw_ctx *ctx = data;
+	pud_t entry = pudp_get(pud), large_entry;
+	unsigned long pa;
+	pmd_t *pmd;
+
+	if (pud_none(entry)) {
+		if (kasan_pud_populate_zero_shadow(pud, addr, next, ctx->mode))
+			return PTW_CONTINUE;
+		pa = try_get_large_pud_pa(pud, addr, next, ctx->mode);
+		if (pa != INVALID_PHYS_ADDR) {
+			large_entry = __pud(pa);
+			large_entry = set_pud_bit(large_entry, REGION3_KERNEL);
+			set_pud(pud, large_entry);
+			ctx->pud_pages++;
+			return PTW_CONTINUE;
+		}
+		pmd = boot_crst_alloc(_SEGMENT_ENTRY_EMPTY);
+		pud_populate(&init_mm, pud, pmd);
+	} else if (pud_leaf(entry)) {
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void s390_boot_ptw_pud_exit(p4d_t *p4d, unsigned long start,
+				   unsigned long end, void *data)
+{
+	struct s390_boot_ptw_ctx *ctx = data;
+
+	if (ctx->mode == POPULATE_IDENTITY)
+		update_page_count(PG_DIRECT_MAP_2G, ctx->pud_pages);
+}
+
+static int s390_boot_ptw_pmd_enter(pud_t *pud, unsigned long addr,
+				   unsigned long end, pmd_t **pmdp, void *data)
+{
+	struct s390_boot_ptw_ctx *ctx = data;
+
+	ctx->pmd_pages = 0;
+	return PTW_DESCEND;
+}
+
+static int s390_boot_ptw_pmd_step(pmd_t *pmd, unsigned long addr,
+				  unsigned long next, void *data)
+{
+	struct s390_boot_ptw_ctx *ctx = data;
+	pmd_t entry = pmdp_get(pmd), large_entry;
+	unsigned long pa;
+	pte_t *pte;
+
+	if (pmd_none(entry)) {
+		if (kasan_pmd_populate_zero_shadow(pmd, addr, next, ctx->mode))
+			return PTW_CONTINUE;
+		pa = try_get_large_pmd_pa(pmd, addr, next, ctx->mode);
+		if (pa != INVALID_PHYS_ADDR) {
+			large_entry = __pmd(pa);
+			large_entry = set_pmd_bit(large_entry, SEGMENT_KERNEL);
+			set_pmd(pmd, large_entry);
+			ctx->pmd_pages++;
+			return PTW_CONTINUE;
+		}
+		pte = boot_pte_alloc();
+		pmd_populate(&init_mm, pmd, pte);
+	} else if (pmd_leaf(entry)) {
+		return PTW_CONTINUE;
+	}
+	pgtable_pte_populate(pmd, addr, next, ctx->mode);
+	return PTW_DESCEND;
+}
+
+static void s390_boot_ptw_pmd_exit(pud_t *pud, unsigned long start,
+				   unsigned long end, void *data)
+{
+	struct s390_boot_ptw_ctx *ctx = data;
+
+	if (ctx->mode == POPULATE_IDENTITY)
+		update_page_count(PG_DIRECT_MAP_1M, ctx->pmd_pages);
 }
 
 static void pgtable_populate(unsigned long addr, unsigned long end, enum populate_mode mode)
 {
-	unsigned long next;
-	pgd_t *pgd;
-	p4d_t *p4d;
+	const struct ptw_ops ops = {
+		.pgd_step	= s390_boot_ptw_pgd_step,
+		.p4d_step	= s390_boot_ptw_p4d_step,
+		.pud_enter	= s390_boot_ptw_pud_enter,
+		.pud_step	= s390_boot_ptw_pud_step,
+		.pud_exit	= s390_boot_ptw_pud_exit,
+		.pmd_enter	= s390_boot_ptw_pmd_enter,
+		.pmd_step	= s390_boot_ptw_pmd_step,
+		.pmd_exit	= s390_boot_ptw_pmd_exit,
+	};
+	struct s390_boot_ptw_ctx ctx = {
+		.mode	= mode,
+	};
 
 	if (!is_kasan_populate_mode(mode)) {
 		boot_debug("%-17s 0x%016lx-0x%016lx -> 0x%016lx-0x%016lx\n",
@@ -451,21 +507,9 @@ static void pgtable_populate(unsigned long addr, unsigned long end, enum populat
 			   resolve_pa_may_alloc(end - 1, 0, mode) + 1);
 	}
 
-	pgd = pgd_offset(&init_mm, addr);
-	for (; addr < end; addr = next, pgd++) {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none(pgdp_get(pgd))) {
-			if (kasan_pgd_populate_zero_shadow(pgd, addr, next, mode))
-				continue;
-			p4d = boot_crst_alloc(_REGION2_ENTRY_EMPTY);
-			pgd_populate(&init_mm, pgd, p4d);
-		}
-#ifdef CONFIG_KASAN
-		if (mode == POPULATE_KASAN_SHALLOW)
-			continue;
-#endif
-		pgtable_p4d_populate(pgd, addr, next, mode);
-	}
+	if (addr >= end)
+		return;
+	ptw_range(pgd_offset(&init_mm, addr), addr, end, &ops, &ctx);
 }
 
 void setup_vmem(unsigned long kernel_start, unsigned long kernel_end, unsigned long asce_limit)

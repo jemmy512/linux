@@ -23,6 +23,7 @@
 #include <linux/pm.h>
 #include <linux/sched.h>
 #include <linux/suspend.h>
+#include <linux/pagewalk.h>
 #include <linux/utsname.h>
 
 /* The logical cpu number we should resume on, initialised to a non-cpu number. */
@@ -192,148 +193,181 @@ static int temp_pgtable_map_pte(pmd_t *dst_pmdp, pmd_t *src_pmdp, unsigned long 
 	return 0;
 }
 
-static int temp_pgtable_map_pmd(pud_t *dst_pudp, pud_t *src_pudp, unsigned long start,
-				unsigned long end, pgprot_t prot)
-{
-	unsigned long next;
-	unsigned long ret;
-	pmd_t *src_pmdp;
-	pmd_t *dst_pmdp;
-
-	if (pud_none(READ_ONCE(*dst_pudp))) {
-		dst_pmdp = (pmd_t *)get_safe_page(GFP_ATOMIC);
-		if (!dst_pmdp)
-			return -ENOMEM;
-
-		pud_populate(NULL, dst_pudp, dst_pmdp);
-	}
-
-	dst_pmdp = pmd_offset(dst_pudp, start);
-	src_pmdp = pmd_offset(src_pudp, start);
-
-	do {
-		pmd_t pmd = READ_ONCE(*src_pmdp);
-
-		next = pmd_addr_end(start, end);
-
-		if (pmd_none(pmd))
-			continue;
-
-		if (pmd_leaf(pmd)) {
-			set_pmd(dst_pmdp, __pmd(pmd_val(pmd) | pgprot_val(prot)));
-		} else {
-			ret = temp_pgtable_map_pte(dst_pmdp, src_pmdp, start, next, prot);
-			if (ret)
-				return -ENOMEM;
-		}
-	} while (dst_pmdp++, src_pmdp++, start = next, start != end);
-
-	return 0;
-}
-
-static int temp_pgtable_map_pud(p4d_t *dst_p4dp, p4d_t *src_p4dp, unsigned long start,
-				unsigned long end, pgprot_t prot)
-{
-	unsigned long next;
-	unsigned long ret;
-	pud_t *dst_pudp;
-	pud_t *src_pudp;
-
-	if (p4d_none(READ_ONCE(*dst_p4dp))) {
-		dst_pudp = (pud_t *)get_safe_page(GFP_ATOMIC);
-		if (!dst_pudp)
-			return -ENOMEM;
-
-		p4d_populate(NULL, dst_p4dp, dst_pudp);
-	}
-
-	dst_pudp = pud_offset(dst_p4dp, start);
-	src_pudp = pud_offset(src_p4dp, start);
-
-	do {
-		pud_t pud = READ_ONCE(*src_pudp);
-
-		next = pud_addr_end(start, end);
-
-		if (pud_none(pud))
-			continue;
-
-		if (pud_leaf(pud)) {
-			set_pud(dst_pudp, __pud(pud_val(pud) | pgprot_val(prot)));
-		} else {
-			ret = temp_pgtable_map_pmd(dst_pudp, src_pudp, start, next, prot);
-			if (ret)
-				return -ENOMEM;
-		}
-	} while (dst_pudp++, src_pudp++, start = next, start != end);
-
-	return 0;
-}
-
-static int temp_pgtable_map_p4d(pgd_t *dst_pgdp, pgd_t *src_pgdp, unsigned long start,
-				unsigned long end, pgprot_t prot)
-{
-	unsigned long next;
-	unsigned long ret;
+struct temp_pgt_ptw_ctx {
+	pgprot_t prot;
+	pgd_t *dst_pgdp;
 	p4d_t *dst_p4dp;
-	p4d_t *src_p4dp;
+	pud_t *dst_pudp;
+	pmd_t *dst_pmdp;
+};
 
-	if (pgd_none(READ_ONCE(*dst_pgdp))) {
+static int temp_pgt_ptw_pgd_step(pgd_t *src_pgdp, unsigned long start,
+				 unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+	pgd_t pgd = READ_ONCE(*src_pgdp);
+
+	if (pgd_none(pgd))
+		return PTW_CONTINUE;
+	if (pgd_leaf(pgd)) {
+		set_pgd(ctx->dst_pgdp, __pgd(pgd_val(pgd) | pgprot_val(ctx->prot)));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void temp_pgt_ptw_pgd_post(pgd_t *src_pgdp, unsigned long start,
+				  unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+
+	ctx->dst_pgdp++;
+}
+
+static int temp_pgt_ptw_p4d_enter(pgd_t *src_pgdp, unsigned long start,
+				  unsigned long end, p4d_t **p4dpp, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+	p4d_t *dst_p4dp;
+
+	if (pgd_none(READ_ONCE(*ctx->dst_pgdp))) {
 		dst_p4dp = (p4d_t *)get_safe_page(GFP_ATOMIC);
 		if (!dst_p4dp)
 			return -ENOMEM;
-
-		pgd_populate(NULL, dst_pgdp, dst_p4dp);
+		pgd_populate(NULL, ctx->dst_pgdp, dst_p4dp);
 	}
-
-	dst_p4dp = p4d_offset(dst_pgdp, start);
-	src_p4dp = p4d_offset(src_pgdp, start);
-
-	do {
-		p4d_t p4d = READ_ONCE(*src_p4dp);
-
-		next = p4d_addr_end(start, end);
-
-		if (p4d_none(p4d))
-			continue;
-
-		if (p4d_leaf(p4d)) {
-			set_p4d(dst_p4dp, __p4d(p4d_val(p4d) | pgprot_val(prot)));
-		} else {
-			ret = temp_pgtable_map_pud(dst_p4dp, src_p4dp, start, next, prot);
-			if (ret)
-				return -ENOMEM;
-		}
-	} while (dst_p4dp++, src_p4dp++, start = next, start != end);
-
-	return 0;
+	ctx->dst_p4dp = p4d_offset(ctx->dst_pgdp, start);
+	return PTW_DESCEND;
 }
+
+static int temp_pgt_ptw_p4d_step(p4d_t *src_p4dp, unsigned long start,
+				 unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+	p4d_t p4d = READ_ONCE(*src_p4dp);
+
+	if (p4d_none(p4d))
+		return PTW_CONTINUE;
+	if (p4d_leaf(p4d)) {
+		set_p4d(ctx->dst_p4dp, __p4d(p4d_val(p4d) | pgprot_val(ctx->prot)));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void temp_pgt_ptw_p4d_post(p4d_t *src_p4dp, unsigned long start,
+				  unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+
+	ctx->dst_p4dp++;
+}
+
+static int temp_pgt_ptw_pud_enter(p4d_t *src_p4dp, unsigned long start,
+				  unsigned long end, pud_t **pudpp, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+	pud_t *dst_pudp;
+
+	if (p4d_none(READ_ONCE(*ctx->dst_p4dp))) {
+		dst_pudp = (pud_t *)get_safe_page(GFP_ATOMIC);
+		if (!dst_pudp)
+			return -ENOMEM;
+		p4d_populate(NULL, ctx->dst_p4dp, dst_pudp);
+	}
+	ctx->dst_pudp = pud_offset(ctx->dst_p4dp, start);
+	return PTW_DESCEND;
+}
+
+static int temp_pgt_ptw_pud_step(pud_t *src_pudp, unsigned long start,
+				 unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+	pud_t pud = READ_ONCE(*src_pudp);
+
+	if (pud_none(pud))
+		return PTW_CONTINUE;
+	if (pud_leaf(pud)) {
+		set_pud(ctx->dst_pudp, __pud(pud_val(pud) | pgprot_val(ctx->prot)));
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void temp_pgt_ptw_pud_post(pud_t *src_pudp, unsigned long start,
+				  unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+
+	ctx->dst_pudp++;
+}
+
+static int temp_pgt_ptw_pmd_enter(pud_t *src_pudp, unsigned long start,
+				  unsigned long end, pmd_t **pmdpp, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+	pmd_t *dst_pmdp;
+
+	if (pud_none(READ_ONCE(*ctx->dst_pudp))) {
+		dst_pmdp = (pmd_t *)get_safe_page(GFP_ATOMIC);
+		if (!dst_pmdp)
+			return -ENOMEM;
+		pud_populate(NULL, ctx->dst_pudp, dst_pmdp);
+	}
+	ctx->dst_pmdp = pmd_offset(ctx->dst_pudp, start);
+	return PTW_DESCEND;
+}
+
+static int temp_pgt_ptw_pmd_step(pmd_t *src_pmdp, unsigned long start,
+				 unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+	pmd_t pmd = READ_ONCE(*src_pmdp);
+
+	if (pmd_none(pmd))
+		return PTW_CONTINUE;
+	if (pmd_leaf(pmd)) {
+		set_pmd(ctx->dst_pmdp, __pmd(pmd_val(pmd) | pgprot_val(ctx->prot)));
+		return PTW_CONTINUE;
+	}
+	if (temp_pgtable_map_pte(ctx->dst_pmdp, src_pmdp, start, next, ctx->prot))
+		return -ENOMEM;
+	return PTW_DESCEND;
+}
+
+static void temp_pgt_ptw_pmd_post(pmd_t *src_pmdp, unsigned long start,
+				  unsigned long next, void *data)
+{
+	struct temp_pgt_ptw_ctx *ctx = data;
+
+	ctx->dst_pmdp++;
+}
+
+static const struct ptw_ops temp_pgt_ptw_ops = {
+	.pgd_step	= temp_pgt_ptw_pgd_step,
+	.pgd_post	= temp_pgt_ptw_pgd_post,
+	.p4d_enter	= temp_pgt_ptw_p4d_enter,
+	.p4d_step	= temp_pgt_ptw_p4d_step,
+	.p4d_post	= temp_pgt_ptw_p4d_post,
+	.pud_enter	= temp_pgt_ptw_pud_enter,
+	.pud_step	= temp_pgt_ptw_pud_step,
+	.pud_post	= temp_pgt_ptw_pud_post,
+	.pmd_enter	= temp_pgt_ptw_pmd_enter,
+	.pmd_step	= temp_pgt_ptw_pmd_step,
+	.pmd_post	= temp_pgt_ptw_pmd_post,
+};
 
 static int temp_pgtable_mapping(pgd_t *pgdp, unsigned long start, unsigned long end, pgprot_t prot)
 {
-	pgd_t *dst_pgdp = pgd_offset_pgd(pgdp, start);
-	pgd_t *src_pgdp = pgd_offset_k(start);
-	unsigned long next;
-	unsigned long ret;
+	struct temp_pgt_ptw_ctx ctx = {
+		.prot		= prot,
+		.dst_pgdp	= pgd_offset_pgd(pgdp, start),
+	};
 
-	do {
-		pgd_t pgd = READ_ONCE(*src_pgdp);
-
-		next = pgd_addr_end(start, end);
-
-		if (pgd_none(pgd))
-			continue;
-
-		if (pgd_leaf(pgd)) {
-			set_pgd(dst_pgdp, __pgd(pgd_val(pgd) | pgprot_val(prot)));
-		} else {
-			ret = temp_pgtable_map_p4d(dst_pgdp, src_pgdp, start, next, prot);
-			if (ret)
-				return -ENOMEM;
-		}
-	} while (dst_pgdp++, src_pgdp++, start = next, start != end);
-
-	return 0;
+	if (start >= end)
+		return 0;
+	return ptw_range(pgd_offset_k(start), start, end,
+			 &temp_pgt_ptw_ops, &ctx);
 }
 
 static unsigned long relocate_restore_code(void)

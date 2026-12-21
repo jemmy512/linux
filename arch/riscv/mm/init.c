@@ -27,6 +27,7 @@
 #include <linux/hugetlb.h>
 #include <linux/kfence.h>
 #include <linux/execmem.h>
+#include <linux/pagewalk.h>
 #include <linux/vmemmap-optimization.h>
 
 #include <asm/alternative.h>
@@ -1600,115 +1601,149 @@ static void __meminit remove_pte_mapping(pte_t *pte_base, unsigned long addr, un
 	}
 }
 
-static void __meminit remove_pmd_mapping(pmd_t *pmd_base, unsigned long addr, unsigned long end,
-					 bool is_vmemmap, struct vmem_altmap *altmap)
+struct riscv_rm_ptw_ctx {
+	bool is_vmemmap;
+	struct vmem_altmap *altmap;
+};
+
+static int __meminit riscv_rm_ptw_pgd_step(pgd_t *pgd, unsigned long addr,
+					   unsigned long next, void *data)
 {
-	unsigned long next;
+	if (!pgd_present(*pgd) || pgd_leaf(*pgd))
+		return PTW_CONTINUE;
+	return PTW_DESCEND;
+}
+
+static int __meminit riscv_rm_ptw_p4d_enter(pgd_t *pgd, unsigned long addr,
+					    unsigned long end, p4d_t **p4dpp,
+					    void *data)
+{
+	p4d_t *p4d_base = p4d_offset(pgd, 0);
+
+	*p4dpp = pgtable_l5_enabled() ? p4d_base + p4d_index(addr) : p4d_base;
+	return PTW_DESCEND;
+}
+
+static int __meminit riscv_rm_ptw_p4d_step(p4d_t *p4dp, unsigned long addr,
+					   unsigned long next, void *data)
+{
+	struct riscv_rm_ptw_ctx *ctx = data;
+	p4d_t p4d = p4dp_get(p4dp);
+
+	if (!p4d_present(p4d))
+		return PTW_CONTINUE;
+
+	if (p4d_leaf(p4d)) {
+		if (pgtable_l5_enabled()) {
+			p4d_clear(p4dp);
+			if (ctx->is_vmemmap)
+				free_vmemmap_storage(p4d_page(p4d), P4D_SIZE,
+						     ctx->altmap);
+		}
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static int __meminit riscv_rm_ptw_pud_enter(p4d_t *p4dp, unsigned long addr,
+					    unsigned long end, pud_t **pudpp,
+					    void *data)
+{
+	pud_t *pud_base = pud_offset(p4dp, 0);
+
+	*pudpp = pgtable_l4_enabled() ? pud_base + pud_index(addr) : pud_base;
+	return PTW_DESCEND;
+}
+
+static int __meminit riscv_rm_ptw_pud_step(pud_t *pudp, unsigned long addr,
+					   unsigned long next, void *data)
+{
+	struct riscv_rm_ptw_ctx *ctx = data;
+	pud_t pud = pudp_get(pudp);
+
+	if (!pud_present(pud))
+		return PTW_CONTINUE;
+
+	if (pud_leaf(pud)) {
+		if (pgtable_l4_enabled()) {
+			pud_clear(pudp);
+			if (ctx->is_vmemmap)
+				free_vmemmap_storage(pud_page(pud), PUD_SIZE,
+						     ctx->altmap);
+		}
+		return PTW_CONTINUE;
+	}
+	return PTW_DESCEND;
+}
+
+static void __meminit riscv_rm_ptw_pud_exit(p4d_t *p4dp, unsigned long start,
+					    unsigned long end, void *data)
+{
+	if (pgtable_l5_enabled())
+		free_pud_table(pud_offset(p4dp, 0), p4dp);
+}
+
+static int __meminit riscv_rm_ptw_pmd_enter(pud_t *pudp, unsigned long addr,
+					    unsigned long end, pmd_t **pmdpp,
+					    void *data)
+{
+	*pmdpp = pmd_offset(pudp, 0) + pmd_index(addr);
+	return PTW_DESCEND;
+}
+
+static int __meminit riscv_rm_ptw_pmd_step(pmd_t *pmdp, unsigned long addr,
+					   unsigned long next, void *data)
+{
+	struct riscv_rm_ptw_ctx *ctx = data;
+	pmd_t pmd = pmdp_get(pmdp);
 	pte_t *pte_base;
-	pmd_t *pmdp, pmd;
 
-	for (; addr < end; addr = next) {
-		next = pmd_addr_end(addr, end);
-		pmdp = pmd_base + pmd_index(addr);
-		pmd = pmdp_get(pmdp);
-		if (!pmd_present(pmd))
-			continue;
+	if (!pmd_present(pmd))
+		return PTW_CONTINUE;
 
-		if (pmd_leaf(pmd)) {
-			pmd_clear(pmdp);
-			if (is_vmemmap)
-				free_vmemmap_storage(pmd_page(pmd), PMD_SIZE, altmap);
-			continue;
-		}
-
-		pte_base = (pte_t *)pmd_page_vaddr(*pmdp);
-		remove_pte_mapping(pte_base, addr, next, is_vmemmap, altmap);
-		free_pte_table(pte_base, pmdp);
+	if (pmd_leaf(pmd)) {
+		pmd_clear(pmdp);
+		if (ctx->is_vmemmap)
+			free_vmemmap_storage(pmd_page(pmd), PMD_SIZE,
+					     ctx->altmap);
+		return PTW_CONTINUE;
 	}
+
+	pte_base = (pte_t *)pmd_page_vaddr(*pmdp);
+	remove_pte_mapping(pte_base, addr, next, ctx->is_vmemmap, ctx->altmap);
+	free_pte_table(pte_base, pmdp);
+	return PTW_DESCEND;
 }
 
-static void __meminit remove_pud_mapping(pud_t *pud_base, unsigned long addr, unsigned long end,
-					 bool is_vmemmap, struct vmem_altmap *altmap)
+static void __meminit riscv_rm_ptw_pmd_exit(pud_t *pudp, unsigned long start,
+					    unsigned long end, void *data)
 {
-	unsigned long next;
-	pud_t *pudp, pud;
-	pmd_t *pmd_base;
-
-	for (; addr < end; addr = next) {
-		next = pud_addr_end(addr, end);
-		pudp = pgtable_l4_enabled() ? pud_base + pud_index(addr) : pud_base;
-		pud = pudp_get(pudp);
-		if (!pud_present(pud))
-			continue;
-
-		if (pud_leaf(pud)) {
-			if (pgtable_l4_enabled()) {
-				pud_clear(pudp);
-				if (is_vmemmap)
-					free_vmemmap_storage(pud_page(pud), PUD_SIZE, altmap);
-			}
-			continue;
-		}
-
-		pmd_base = pmd_offset(pudp, 0);
-		remove_pmd_mapping(pmd_base, addr, next, is_vmemmap, altmap);
-
-		if (pgtable_l4_enabled())
-			free_pmd_table(pmd_base, pudp);
-	}
+	if (pgtable_l4_enabled())
+		free_pmd_table(pmd_offset(pudp, 0), pudp);
 }
 
-static void __meminit remove_p4d_mapping(p4d_t *p4d_base, unsigned long addr, unsigned long end,
-					 bool is_vmemmap, struct vmem_altmap *altmap)
-{
-	unsigned long next;
-	p4d_t *p4dp, p4d;
-	pud_t *pud_base;
-
-	for (; addr < end; addr = next) {
-		next = p4d_addr_end(addr, end);
-		p4dp = pgtable_l5_enabled() ? p4d_base + p4d_index(addr) : p4d_base;
-		p4d = p4dp_get(p4dp);
-		if (!p4d_present(p4d))
-			continue;
-
-		if (p4d_leaf(p4d)) {
-			if (pgtable_l5_enabled()) {
-				p4d_clear(p4dp);
-				if (is_vmemmap)
-					free_vmemmap_storage(p4d_page(p4d), P4D_SIZE, altmap);
-			}
-			continue;
-		}
-
-		pud_base = pud_offset(p4dp, 0);
-		remove_pud_mapping(pud_base, addr, next, is_vmemmap, altmap);
-
-		if (pgtable_l5_enabled())
-			free_pud_table(pud_base, p4dp);
-	}
-}
+static const struct ptw_ops riscv_rm_ptw_ops = {
+	.pgd_step	= riscv_rm_ptw_pgd_step,
+	.p4d_enter	= riscv_rm_ptw_p4d_enter,
+	.p4d_step	= riscv_rm_ptw_p4d_step,
+	.pud_enter	= riscv_rm_ptw_pud_enter,
+	.pud_step	= riscv_rm_ptw_pud_step,
+	.pud_exit	= riscv_rm_ptw_pud_exit,
+	.pmd_enter	= riscv_rm_ptw_pmd_enter,
+	.pmd_step	= riscv_rm_ptw_pmd_step,
+	.pmd_exit	= riscv_rm_ptw_pmd_exit,
+};
 
 static void __meminit remove_pgd_mapping(unsigned long va, unsigned long end, bool is_vmemmap,
 					 struct vmem_altmap *altmap)
 {
-	unsigned long addr, next;
-	p4d_t *p4d_base;
-	pgd_t *pgd;
+	struct riscv_rm_ptw_ctx ctx = {
+		.is_vmemmap	= is_vmemmap,
+		.altmap		= altmap,
+	};
 
-	for (addr = va; addr < end; addr = next) {
-		next = pgd_addr_end(addr, end);
-		pgd = pgd_offset_k(addr);
-
-		if (!pgd_present(*pgd))
-			continue;
-
-		if (pgd_leaf(*pgd))
-			continue;
-
-		p4d_base = p4d_offset(pgd, 0);
-		remove_p4d_mapping(p4d_base, addr, next, is_vmemmap, altmap);
-	}
+	if (va < end)
+		ptw_range(pgd_offset_k(va), va, end, &riscv_rm_ptw_ops, &ctx);
 
 	flush_tlb_all();
 }

@@ -93,169 +93,118 @@ static const struct mm_walk_ops pageattr_ops = {
 };
 
 #ifdef CONFIG_64BIT
-static int __split_linear_mapping_pmd(pud_t *pudp,
-				      unsigned long vaddr, unsigned long end)
+static int split_lm_ptw_p4d_step(p4d_t *p4dp, unsigned long vaddr,
+				 unsigned long next, void *data)
 {
-	pmd_t *pmdp;
-	unsigned long next;
+	/*
+	 * If [vaddr; next] covers the whole P4D, we don't need to split,
+	 * we'll change the protections on the whole P4D.
+	 */
+	if (next - vaddr >= P4D_SIZE && vaddr <= (vaddr & P4D_MASK))
+		return PTW_CONTINUE;
 
-	pmdp = pmd_offset(pudp, vaddr);
+	if (p4d_leaf(p4dp_get(p4dp))) {
+		struct page *pud_page;
+		unsigned long pfn = _p4d_pfn(p4dp_get(p4dp));
+		pgprot_t prot = __pgprot(p4d_val(p4dp_get(p4dp)) & ~_PAGE_PFN_MASK);
+		pud_t *pudp_new;
+		int i;
 
-	do {
-		next = pmd_addr_end(vaddr, end);
-
-		if (next - vaddr >= PMD_SIZE &&
-		    vaddr <= (vaddr & PMD_MASK) && end >= next)
-			continue;
-
-		if (pmd_leaf(pmdp_get(pmdp))) {
-			struct page *pte_page;
-			unsigned long pfn = _pmd_pfn(pmdp_get(pmdp));
-			pgprot_t prot = __pgprot(pmd_val(pmdp_get(pmdp)) & ~_PAGE_PFN_MASK);
-			pte_t *ptep_new;
-			int i;
-
-			pte_page = alloc_page(GFP_KERNEL);
-			if (!pte_page)
-				return -ENOMEM;
-
-			ptep_new = (pte_t *)page_address(pte_page);
-			for (i = 0; i < PTRS_PER_PTE; ++i, ++ptep_new)
-				set_pte(ptep_new, pfn_pte(pfn + i, prot));
-
-			smp_wmb();
-
-			set_pmd(pmdp, pfn_pmd(page_to_pfn(pte_page), PAGE_TABLE));
-		}
-	} while (pmdp++, vaddr = next, vaddr != end);
-
-	return 0;
-}
-
-static int __split_linear_mapping_pud(p4d_t *p4dp,
-				      unsigned long vaddr, unsigned long end)
-{
-	pud_t *pudp;
-	unsigned long next;
-	int ret;
-
-	pudp = pud_offset(p4dp, vaddr);
-
-	do {
-		next = pud_addr_end(vaddr, end);
-
-		if (next - vaddr >= PUD_SIZE &&
-		    vaddr <= (vaddr & PUD_MASK) && end >= next)
-			continue;
-
-		if (pud_leaf(pudp_get(pudp))) {
-			struct page *pmd_page;
-			unsigned long pfn = _pud_pfn(pudp_get(pudp));
-			pgprot_t prot = __pgprot(pud_val(pudp_get(pudp)) & ~_PAGE_PFN_MASK);
-			pmd_t *pmdp_new;
-			int i;
-
-			pmd_page = alloc_page(GFP_KERNEL);
-			if (!pmd_page)
-				return -ENOMEM;
-
-			pmdp_new = (pmd_t *)page_address(pmd_page);
-			for (i = 0; i < PTRS_PER_PMD; ++i, ++pmdp_new)
-				set_pmd(pmdp_new,
-					pfn_pmd(pfn + ((i * PMD_SIZE) >> PAGE_SHIFT), prot));
-
-			smp_wmb();
-
-			set_pud(pudp, pfn_pud(page_to_pfn(pmd_page), PAGE_TABLE));
-		}
-
-		ret = __split_linear_mapping_pmd(pudp, vaddr, next);
-		if (ret)
-			return ret;
-	} while (pudp++, vaddr = next, vaddr != end);
-
-	return 0;
-}
-
-static int __split_linear_mapping_p4d(pgd_t *pgdp,
-				      unsigned long vaddr, unsigned long end)
-{
-	p4d_t *p4dp;
-	unsigned long next;
-	int ret;
-
-	p4dp = p4d_offset(pgdp, vaddr);
-
-	do {
-		next = p4d_addr_end(vaddr, end);
+		pud_page = alloc_page(GFP_KERNEL);
+		if (!pud_page)
+			return -ENOMEM;
 
 		/*
-		 * If [vaddr; end] contains [vaddr & P4D_MASK; next], we don't
-		 * need to split, we'll change the protections on the whole P4D.
+		 * Fill the pud level with leaf puds that have the same
+		 * protections as the leaf p4d.
 		 */
-		if (next - vaddr >= P4D_SIZE &&
-		    vaddr <= (vaddr & P4D_MASK) && end >= next)
-			continue;
+		pudp_new = (pud_t *)page_address(pud_page);
+		for (i = 0; i < PTRS_PER_PUD; ++i, ++pudp_new)
+			set_pud(pudp_new,
+				pfn_pud(pfn + ((i * PUD_SIZE) >> PAGE_SHIFT), prot));
 
-		if (p4d_leaf(p4dp_get(p4dp))) {
-			struct page *pud_page;
-			unsigned long pfn = _p4d_pfn(p4dp_get(p4dp));
-			pgprot_t prot = __pgprot(p4d_val(p4dp_get(p4dp)) & ~_PAGE_PFN_MASK);
-			pud_t *pudp_new;
-			int i;
+		/*
+		 * Make sure the pud filling is not reordered with the
+		 * p4d store which could result in seeing a partially
+		 * filled pud level.
+		 */
+		smp_wmb();
 
-			pud_page = alloc_page(GFP_KERNEL);
-			if (!pud_page)
-				return -ENOMEM;
-
-			/*
-			 * Fill the pud level with leaf puds that have the same
-			 * protections as the leaf p4d.
-			 */
-			pudp_new = (pud_t *)page_address(pud_page);
-			for (i = 0; i < PTRS_PER_PUD; ++i, ++pudp_new)
-				set_pud(pudp_new,
-					pfn_pud(pfn + ((i * PUD_SIZE) >> PAGE_SHIFT), prot));
-
-			/*
-			 * Make sure the pud filling is not reordered with the
-			 * p4d store which could result in seeing a partially
-			 * filled pud level.
-			 */
-			smp_wmb();
-
-			set_p4d(p4dp, pfn_p4d(page_to_pfn(pud_page), PAGE_TABLE));
-		}
-
-		ret = __split_linear_mapping_pud(p4dp, vaddr, next);
-		if (ret)
-			return ret;
-	} while (p4dp++, vaddr = next, vaddr != end);
-
-	return 0;
+		set_p4d(p4dp, pfn_p4d(page_to_pfn(pud_page), PAGE_TABLE));
+	}
+	return PTW_DESCEND;
 }
 
-static int __split_linear_mapping_pgd(pgd_t *pgdp,
-				      unsigned long vaddr,
-				      unsigned long end)
+static int split_lm_ptw_pud_step(pud_t *pudp, unsigned long vaddr,
+				 unsigned long next, void *data)
 {
-	unsigned long next;
-	int ret;
+	if (next - vaddr >= PUD_SIZE && vaddr <= (vaddr & PUD_MASK))
+		return PTW_CONTINUE;
 
-	do {
-		next = pgd_addr_end(vaddr, end);
-		/* We never use PGD mappings for the linear mapping */
-		ret = __split_linear_mapping_p4d(pgdp, vaddr, next);
-		if (ret)
-			return ret;
-	} while (pgdp++, vaddr = next, vaddr != end);
+	if (pud_leaf(pudp_get(pudp))) {
+		struct page *pmd_page;
+		unsigned long pfn = _pud_pfn(pudp_get(pudp));
+		pgprot_t prot = __pgprot(pud_val(pudp_get(pudp)) & ~_PAGE_PFN_MASK);
+		pmd_t *pmdp_new;
+		int i;
 
-	return 0;
+		pmd_page = alloc_page(GFP_KERNEL);
+		if (!pmd_page)
+			return -ENOMEM;
+
+		pmdp_new = (pmd_t *)page_address(pmd_page);
+		for (i = 0; i < PTRS_PER_PMD; ++i, ++pmdp_new)
+			set_pmd(pmdp_new,
+				pfn_pmd(pfn + ((i * PMD_SIZE) >> PAGE_SHIFT), prot));
+
+		smp_wmb();
+
+		set_pud(pudp, pfn_pud(page_to_pfn(pmd_page), PAGE_TABLE));
+	}
+	return PTW_DESCEND;
 }
+
+static int split_lm_ptw_pmd_step(pmd_t *pmdp, unsigned long vaddr,
+				 unsigned long next, void *data)
+{
+	if (next - vaddr >= PMD_SIZE && vaddr <= (vaddr & PMD_MASK))
+		return PTW_CONTINUE;
+
+	if (pmd_leaf(pmdp_get(pmdp))) {
+		struct page *pte_page;
+		unsigned long pfn = _pmd_pfn(pmdp_get(pmdp));
+		pgprot_t prot = __pgprot(pmd_val(pmdp_get(pmdp)) & ~_PAGE_PFN_MASK);
+		pte_t *ptep_new;
+		int i;
+
+		pte_page = alloc_page(GFP_KERNEL);
+		if (!pte_page)
+			return -ENOMEM;
+
+		ptep_new = (pte_t *)page_address(pte_page);
+		for (i = 0; i < PTRS_PER_PTE; ++i, ++ptep_new)
+			set_pte(ptep_new, pfn_pte(pfn + i, prot));
+
+		smp_wmb();
+
+		set_pmd(pmdp, pfn_pmd(page_to_pfn(pte_page), PAGE_TABLE));
+	}
+	return PTW_DESCEND;
+}
+
+static const struct ptw_ops split_lm_ptw_ops = {
+	/* We never use PGD mappings for the linear mapping */
+	.p4d_step	= split_lm_ptw_p4d_step,
+	.pud_step	= split_lm_ptw_pud_step,
+	.pmd_step	= split_lm_ptw_pmd_step,
+};
 
 static int split_linear_mapping(unsigned long start, unsigned long end)
 {
-	return __split_linear_mapping_pgd(pgd_offset_k(start), start, end);
+	if (start >= end)
+		return 0;
+	return ptw_range(pgd_offset_k(start), start, end,
+			 &split_lm_ptw_ops, NULL);
 }
 #endif	/* CONFIG_64BIT */
 

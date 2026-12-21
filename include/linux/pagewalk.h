@@ -2,9 +2,18 @@
 #ifndef _LINUX_PAGEWALK_H
 #define _LINUX_PAGEWALK_H
 
+#ifndef BOOT_COMPRESSED_MISC_H
 #include <linux/mm.h>
+#else
+#include <linux/pgtable.h>
+#endif
 
+struct address_space;
+struct folio;
+struct mm_struct;
 struct mm_walk;
+struct page;
+struct vm_area_struct;
 
 /* Locking requirement during a page walk. */
 enum page_walk_lock {
@@ -197,5 +206,327 @@ struct folio *folio_walk_start(struct folio_walk *fw,
 		pte_unmap((__fw)->ptep); \
 	vma_pgtable_walk_end(__vma); \
 } while (0)
+
+/**
+ * enum ptw_step - step control returned by struct ptw_ops
+ * @PTW_DESCEND:	descend into the next page table level
+ * @PTW_CONTINUE:	advance to the next entry at this level
+ * @PTW_AGAIN:		re-evaluate the current entry at @addr
+ * @PTW_STOP:		terminate the walk early without error
+ * @PTW_NEXT_TABLE:	finish the current table early and proceed to @*_exit
+ *
+ * Negative return values from callbacks abort the walk and are propagated to
+ * the caller of ptw_range(). Positive values other than the enum constants
+ * below are disallowable; use @PTW_* for flow control.
+ */
+enum ptw_step {
+	PTW_DESCEND	= 0,
+	PTW_CONTINUE	= 1,
+	PTW_AGAIN	= 2,
+	PTW_STOP	= 3,
+	PTW_NEXT_TABLE	= 4,
+};
+
+#define PTW_CALLER_RET_BIAS	0x40000000
+
+static __always_inline int ptw_encode_ret(int err)
+{
+	if (err <= 0)
+		return err;
+	return err + PTW_CALLER_RET_BIAS;
+}
+
+static __always_inline int ptw_decode_ret(int ret)
+{
+	if (ret > PTW_CALLER_RET_BIAS)
+		return ret - PTW_CALLER_RET_BIAS;
+	return ret == PTW_STOP ? 0 : ret;
+}
+
+/**
+ * struct ptw_ops - inline callbacks for ptw_range()
+ * @pgd_step:	inspect/handle @pgd covering [@addr, @next)
+ * @pgd_post:	optional hook invoked after finishing [@addr, @next) in @pgd
+ * @p4d_enter:	optional hook invoked before iterating P4D entries of @pgd;
+ *		may set *@p4dp to override p4d_offset(@pgd, @addr) (e.g. fixmap)
+ * @p4d_step:	inspect/handle @p4d covering [@addr, @next)
+ * @p4d_post:	optional hook invoked after finishing [@addr, @next) in @p4d
+ * @p4d_exit:	optional hook paired with @p4d_enter on leaving P4D table
+ * @pud_enter:	optional hook invoked before iterating PUD entries of @p4d;
+ *		may set *@pudp to override pud_offset(@p4d, @addr) (e.g. fixmap)
+ * @pud_step:	inspect/handle @pud covering [@addr, @next)
+ * @pud_post:	optional hook invoked after finishing [@addr, @next) in @pud
+ * @pud_exit:	optional hook paired with @pud_enter on leaving PUD table
+ * @pmd_enter:	optional hook invoked before iterating PMD entries of @pud;
+ *		may set *@pmdp to override pmd_offset(@pud, @addr) (e.g. fixmap)
+ * @pmd_step:	inspect/handle @pmd covering [@addr, @next)
+ * @pmd_post:	optional hook invoked after finishing [@addr, @next) in @pmd
+ * @pmd_exit:	optional hook paired with @pmd_enter on leaving PMD table
+ * @pte_range:	handle PTE table under @pmd for [@addr, @next). Updating *@addr
+ *		to a value < @next with %PTW_AGAIN resumes the PMD entry at the
+ *		updated *@addr (e.g. after dropping PTL).
+ *
+ * Designed to be passed as a static const table to __always_inline walkers so
+ * the compiler constant-propagates and devirtualizes all callbacks.
+ */
+struct ptw_ops {
+	int (*pgd_step)(pgd_t *pgd, unsigned long addr, unsigned long next,
+			void *ctx);
+	void (*pgd_post)(pgd_t *pgd, unsigned long addr, unsigned long next,
+			 void *ctx);
+
+	int (*p4d_enter)(pgd_t *pgd, unsigned long addr, unsigned long end,
+			 p4d_t **p4dp, void *ctx);
+	int (*p4d_step)(p4d_t *p4d, unsigned long addr, unsigned long next,
+			void *ctx);
+	void (*p4d_post)(p4d_t *p4d, unsigned long addr, unsigned long next,
+			 void *ctx);
+	void (*p4d_exit)(pgd_t *pgd, unsigned long addr, unsigned long end,
+			 void *ctx);
+
+	int (*pud_enter)(p4d_t *p4d, unsigned long addr, unsigned long end,
+			 pud_t **pudp, void *ctx);
+	int (*pud_step)(pud_t *pud, unsigned long addr, unsigned long next,
+			void *ctx);
+	void (*pud_post)(pud_t *pud, unsigned long addr, unsigned long next,
+			 void *ctx);
+	void (*pud_exit)(p4d_t *p4d, unsigned long addr, unsigned long end,
+			 void *ctx);
+
+	int (*pmd_enter)(pud_t *pud, unsigned long addr, unsigned long end,
+			 pmd_t **pmdp, void *ctx);
+	int (*pmd_step)(pmd_t *pmd, unsigned long addr, unsigned long next,
+			void *ctx);
+	void (*pmd_post)(pmd_t *pmd, unsigned long addr, unsigned long next,
+			 void *ctx);
+	void (*pmd_exit)(pud_t *pud, unsigned long addr, unsigned long end,
+			 void *ctx);
+
+	int (*pte_range)(pmd_t *pmd, unsigned long *addr, unsigned long next,
+			 void *ctx);
+};
+
+static __always_inline bool ptw_has_pmd_ops(const struct ptw_ops *ops)
+{
+	return ops->pmd_enter || ops->pmd_step || ops->pte_range ||
+	       ops->pmd_post || ops->pmd_exit;
+}
+
+static __always_inline bool ptw_has_pud_ops(const struct ptw_ops *ops)
+{
+	return ops->pud_enter || ops->pud_step || ops->pud_post ||
+	       ops->pud_exit || ptw_has_pmd_ops(ops);
+}
+
+static __always_inline bool ptw_has_p4d_ops(const struct ptw_ops *ops)
+{
+	return ops->p4d_enter || ops->p4d_step || ops->p4d_post ||
+	       ops->p4d_exit || ptw_has_pud_ops(ops);
+}
+
+static __always_inline int
+ptw_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
+	      const struct ptw_ops *ops, void *ctx)
+{
+	unsigned long start = addr, next;
+	pmd_t *pmd = NULL;
+	int ret = 0;
+
+	if (ops->pmd_enter) {
+		ret = ops->pmd_enter(pud, addr, end, &pmd, ctx);
+		if (ret == PTW_CONTINUE)
+			return 0;
+		if (ret)
+			return ret;
+	}
+
+	if (!pmd)
+		pmd = pmd_offset(pud, addr);
+	do {
+again:
+		next = pmd_addr_end(addr, end);
+		if (ops->pmd_step) {
+			ret = ops->pmd_step(pmd, addr, next, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret == PTW_CONTINUE)
+				goto next_entry;
+			if (ret == PTW_NEXT_TABLE)
+				goto done_table;
+			if (ret)
+				goto out;
+		}
+		if (ops->pte_range) {
+			ret = ops->pte_range(pmd, &addr, next, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret == PTW_CONTINUE)
+				goto next_entry;
+			if (ret == PTW_NEXT_TABLE)
+				goto done_table;
+			if (ret)
+				goto out;
+		}
+next_entry:
+		if (ops->pmd_post)
+			ops->pmd_post(pmd, addr, next, ctx);
+	} while (pmd++, addr = next, addr != end);
+
+done_table:
+	ret = 0;
+out:
+	if (ops->pmd_exit)
+		ops->pmd_exit(pud, start, end, ctx);
+	return ret;
+}
+
+static __always_inline int
+ptw_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
+	      const struct ptw_ops *ops, void *ctx)
+{
+	unsigned long start = addr, next;
+	pud_t *pud = NULL;
+	int ret = 0;
+
+	if (ops->pud_enter) {
+		ret = ops->pud_enter(p4d, addr, end, &pud, ctx);
+		if (ret == PTW_CONTINUE)
+			return 0;
+		if (ret)
+			return ret;
+	}
+
+	if (!pud)
+		pud = pud_offset(p4d, addr);
+	do {
+again:
+		next = pud_addr_end(addr, end);
+		if (ops->pud_step) {
+			ret = ops->pud_step(pud, addr, next, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret == PTW_CONTINUE)
+				goto next_entry;
+			if (ret == PTW_NEXT_TABLE)
+				goto done_table;
+			if (ret)
+				goto out;
+		}
+		if (ptw_has_pmd_ops(ops)) {
+			ret = ptw_pmd_range(pud, addr, next, ops, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret)
+				goto out;
+		}
+next_entry:
+		if (ops->pud_post)
+			ops->pud_post(pud, addr, next, ctx);
+	} while (pud++, addr = next, addr != end);
+
+done_table:
+	ret = 0;
+out:
+	if (ops->pud_exit)
+		ops->pud_exit(p4d, start, end, ctx);
+	return ret;
+}
+
+static __always_inline int
+ptw_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
+	      const struct ptw_ops *ops, void *ctx)
+{
+	unsigned long start = addr, next;
+	p4d_t *p4d = NULL;
+	int ret = 0;
+
+	if (ops->p4d_enter) {
+		ret = ops->p4d_enter(pgd, addr, end, &p4d, ctx);
+		if (ret == PTW_CONTINUE)
+			return 0;
+		if (ret)
+			return ret;
+	}
+
+	if (!p4d)
+		p4d = p4d_offset(pgd, addr);
+	do {
+again:
+		next = p4d_addr_end(addr, end);
+		if (ops->p4d_step) {
+			ret = ops->p4d_step(p4d, addr, next, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret == PTW_CONTINUE)
+				goto next_entry;
+			if (ret == PTW_NEXT_TABLE)
+				goto done_table;
+			if (ret)
+				goto out;
+		}
+		if (ptw_has_pud_ops(ops)) {
+			ret = ptw_pud_range(p4d, addr, next, ops, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret)
+				goto out;
+		}
+next_entry:
+		if (ops->p4d_post)
+			ops->p4d_post(p4d, addr, next, ctx);
+	} while (p4d++, addr = next, addr != end);
+
+done_table:
+	ret = 0;
+out:
+	if (ops->p4d_exit)
+		ops->p4d_exit(pgd, start, end, ctx);
+	return ret;
+}
+
+static __always_inline int
+ptw_pgd_range(pgd_t *pgd, unsigned long addr, unsigned long end,
+	      const struct ptw_ops *ops, void *ctx)
+{
+	unsigned long next;
+	int ret;
+
+	do {
+again:
+		next = pgd_addr_end(addr, end);
+		if (ops->pgd_step) {
+			ret = ops->pgd_step(pgd, addr, next, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret == PTW_CONTINUE)
+				goto next_entry;
+			if (ret == PTW_NEXT_TABLE)
+				return 0;
+			if (ret)
+				return ret;
+		}
+		if (ptw_has_p4d_ops(ops)) {
+			ret = ptw_p4d_range(pgd, addr, next, ops, ctx);
+			if (ret == PTW_AGAIN)
+				goto again;
+			if (ret)
+				return ret;
+		}
+next_entry:
+		if (ops->pgd_post)
+			ops->pgd_post(pgd, addr, next, ctx);
+	} while (pgd++, addr = next, addr != end);
+
+	return 0;
+}
+
+static __always_inline int
+ptw_range(pgd_t *pgd, unsigned long addr, unsigned long end,
+	  const struct ptw_ops *ops, void *ctx)
+{
+	int ret = ptw_pgd_range(pgd, addr, end, ops, ctx);
+
+	return ptw_decode_ret(ret);
+}
 
 #endif /* _LINUX_PAGEWALK_H */
