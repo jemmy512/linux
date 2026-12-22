@@ -2,9 +2,18 @@
 #ifndef _LINUX_PAGEWALK_H
 #define _LINUX_PAGEWALK_H
 
+#ifndef BOOT_COMPRESSED_MISC_H
 #include <linux/mm.h>
+#else
+#include <linux/pgtable.h>
+#endif
 
+struct address_space;
+struct folio;
+struct mm_struct;
 struct mm_walk;
+struct page;
+struct vm_area_struct;
 
 /* Locking requirement during a page walk. */
 enum page_walk_lock {
@@ -197,5 +206,468 @@ struct folio *folio_walk_start(struct folio_walk *fw,
 		pte_unmap((__fw)->ptep); \
 	vma_pgtable_walk_end(__vma); \
 } while (0)
+
+/**
+ * enum pti_level - page table level currently visited by struct pt_iterator
+ * @PTI_PGD:	PGD level (@pti->pgd)
+ * @PTI_P4D:	P4D level (@pti->p4d)
+ * @PTI_PUD:	PUD level (@pti->pud)
+ * @PTI_PMD:	PMD level (@pti->pmd)
+ * @PTI_NR_LEVELS: number of iterable directory levels above PTE
+ */
+enum pti_level {
+	PTI_PGD = 0,
+	PTI_P4D,
+	PTI_PUD,
+	PTI_PMD,
+	PTI_NR_LEVELS,
+};
+
+/**
+ * enum pti_event - yield point of struct pt_iterator
+ * @PTI_DONE:	iteration finished
+ * @PTI_ENTER:	about to enter child table at @pti->level covering
+ *		[@pti->table_start, @pti->table_end); caller may allocate or
+ *		map (e.g. fixmap) and assign @pti->p4d / @pti->pud / @pti->pmd,
+ *		or call pti_skip() to skip this table
+ * @PTI_STEP:	visiting entry at @pti->level covering [@pti->addr, @pti->next)
+ * @PTI_POST:	finished subtree under entry at @pti->level
+ * @PTI_EXIT:	leaving table at @pti->level covering
+ *		[@pti->table_start, @pti->table_end) (paired with @PTI_ENTER)
+ */
+enum pti_event {
+	PTI_DONE = 0,
+	PTI_ENTER,
+	PTI_STEP,
+	PTI_POST,
+	PTI_EXIT,
+};
+
+enum pti_action {
+	PTI_ACT_DESCEND = 0,
+	PTI_ACT_SKIP,
+	PTI_ACT_AGAIN,
+	PTI_ACT_NEXT_TABLE,
+	PTI_ACT_STOP,
+};
+
+/* Event subscription mask passed to pti_next() / for_each_pti() */
+#define PTI_F_PGD_STEP		BIT(0)
+#define PTI_F_PGD_POST		BIT(1)
+#define PTI_F_P4D_ENTER		BIT(2)
+#define PTI_F_P4D_STEP		BIT(3)
+#define PTI_F_P4D_POST		BIT(4)
+#define PTI_F_P4D_EXIT		BIT(5)
+#define PTI_F_PUD_ENTER		BIT(6)
+#define PTI_F_PUD_STEP		BIT(7)
+#define PTI_F_PUD_POST		BIT(8)
+#define PTI_F_PUD_EXIT		BIT(9)
+#define PTI_F_PMD_ENTER		BIT(10)
+#define PTI_F_PMD_STEP		BIT(11)
+#define PTI_F_PMD_POST		BIT(12)
+#define PTI_F_PMD_EXIT		BIT(13)
+
+#define PTI_F_STEPS \
+	(PTI_F_PGD_STEP | PTI_F_P4D_STEP | PTI_F_PUD_STEP | PTI_F_PMD_STEP)
+
+#define PTI_F_PMD_MASK \
+	(PTI_F_PMD_ENTER | PTI_F_PMD_STEP | PTI_F_PMD_POST | PTI_F_PMD_EXIT)
+#define PTI_F_PUD_MASK \
+	(PTI_F_PUD_ENTER | PTI_F_PUD_STEP | PTI_F_PUD_POST | PTI_F_PUD_EXIT | \
+	 PTI_F_PMD_MASK)
+#define PTI_F_P4D_MASK \
+	(PTI_F_P4D_ENTER | PTI_F_P4D_STEP | PTI_F_P4D_POST | PTI_F_P4D_EXIT | \
+	 PTI_F_PUD_MASK)
+#define PTI_F_EXIT_MASK \
+	(PTI_F_P4D_EXIT | PTI_F_PUD_EXIT | PTI_F_PMD_EXIT)
+
+/**
+ * struct pt_iterator - stateful page table range iterator
+ * @addr:		start address of current entry (may be updated < @next
+ *			together with pti_again() to resume mid-entry)
+ * @next:		end address of current entry
+ * @end:		end address of overall walk
+ * @table_start:	start address of current table (valid in ENTER / EXIT)
+ * @table_end:		end address of current table (valid in ENTER / EXIT)
+ * @level:		current page table level (PTI_PGD .. PTI_PMD)
+ * @event:		current event (PTI_ENTER / PTI_STEP / PTI_POST / PTI_EXIT)
+ * @action:		next transition requested by caller
+ * @stopping:		draining active tables for paired PTI_EXIT on pti_stop()
+ * @pgd:		current PGD pointer
+ * @p4d:		current P4D pointer
+ * @pud:		current PUD pointer
+ * @pmd:		current PMD pointer
+ * @start:		per-level table start stack
+ * @bound:		per-level table end stack
+ */
+struct pt_iterator {
+	unsigned long	addr;
+	unsigned long	next;
+	unsigned long	end;
+	unsigned long	table_start;
+	unsigned long	table_end;
+
+	enum pti_level	level;
+	enum pti_event	event;
+	enum pti_action	action;
+	bool		stopping;
+
+	pgd_t		*pgd;
+	p4d_t		*p4d;
+	pud_t		*pud;
+	pmd_t		*pmd;
+
+	unsigned long	start[PTI_NR_LEVELS];
+	unsigned long	bound[PTI_NR_LEVELS];
+};
+
+#define PT_ITERATOR(name, __pgd, __addr, __end)				\
+	struct pt_iterator name = {					\
+		.addr		= (__addr),				\
+		.end		= (__end),				\
+		.level		= PTI_PGD,				\
+		.event		= PTI_DONE,				\
+		.pgd		= (__pgd),				\
+		.start		= { [PTI_PGD] = (__addr) },		\
+		.bound		= { [PTI_PGD] = (__end) },		\
+	}
+
+static __always_inline void pti_init(struct pt_iterator *pti, pgd_t *pgd,
+				     unsigned long addr, unsigned long end)
+{
+	*pti = (struct pt_iterator){
+		.addr	= addr,
+		.end	= end,
+		.level	= PTI_PGD,
+		.event	= PTI_DONE,
+		.pgd	= pgd,
+		.start	= { [PTI_PGD] = addr },
+		.bound	= { [PTI_PGD] = end },
+	};
+}
+
+/**
+ * pti_skip - skip descending into the current entry / table and advance
+ * @pti: the page table iterator
+ */
+static __always_inline void pti_skip(struct pt_iterator *pti)
+{
+	pti->action = PTI_ACT_SKIP;
+}
+
+/**
+ * pti_again - re-evaluate the current entry at @pti->addr
+ * @pti: the page table iterator
+ */
+static __always_inline void pti_again(struct pt_iterator *pti)
+{
+	pti->action = PTI_ACT_AGAIN;
+}
+
+/**
+ * pti_next_table - finish the current table early and proceed to PTI_EXIT
+ * @pti: the page table iterator
+ */
+static __always_inline void pti_next_table(struct pt_iterator *pti)
+{
+	pti->action = PTI_ACT_NEXT_TABLE;
+}
+
+/**
+ * pti_stop - terminate the walk early, still running paired PTI_EXIT events
+ * @pti: the page table iterator
+ *
+ * Unlike a raw 'break', pti_stop() drains any active child tables through
+ * their PTI_EXIT events (e.g. clearing fixmaps or ending mmu_notifier ranges)
+ * before terminating the loop.
+ */
+static __always_inline void pti_stop(struct pt_iterator *pti)
+{
+	pti->action = PTI_ACT_STOP;
+}
+
+static __always_inline unsigned long
+__pti_addr_end(enum pti_level level, unsigned long addr, unsigned long end)
+{
+	switch (level) {
+	case PTI_PGD:
+		return pgd_addr_end(addr, end);
+	case PTI_P4D:
+		return p4d_addr_end(addr, end);
+	case PTI_PUD:
+		return pud_addr_end(addr, end);
+	case PTI_PMD:
+		return pmd_addr_end(addr, end);
+	default:
+		return end;
+	}
+}
+
+static __always_inline void __pti_advance_ptr(struct pt_iterator *pti)
+{
+	switch (pti->level) {
+	case PTI_PGD:
+		pti->pgd++;
+		break;
+	case PTI_P4D:
+		pti->p4d++;
+		break;
+	case PTI_PUD:
+		pti->pud++;
+		break;
+	case PTI_PMD:
+		pti->pmd++;
+		break;
+	default:
+		break;
+	}
+}
+
+static __always_inline void __pti_reset_child_ptr(struct pt_iterator *pti,
+						  enum pti_level child)
+{
+	switch (child) {
+	case PTI_P4D:
+		pti->p4d = NULL;
+		break;
+	case PTI_PUD:
+		pti->pud = NULL;
+		break;
+	case PTI_PMD:
+		pti->pmd = NULL;
+		break;
+	default:
+		break;
+	}
+}
+
+static __always_inline void __pti_resolve_ptr(struct pt_iterator *pti)
+{
+	switch (pti->level) {
+	case PTI_P4D:
+		if (!pti->p4d)
+			pti->p4d = p4d_offset(pti->pgd, pti->addr);
+		break;
+	case PTI_PUD:
+		if (!pti->pud)
+			pti->pud = pud_offset(pti->p4d, pti->addr);
+		break;
+	case PTI_PMD:
+		if (!pti->pmd)
+			pti->pmd = pmd_offset(pti->pud, pti->addr);
+		break;
+	default:
+		break;
+	}
+}
+
+static __always_inline bool __pti_can_descend(enum pti_level level,
+					      unsigned int flags)
+{
+	switch (level) {
+	case PTI_PGD:
+		return flags & PTI_F_P4D_MASK;
+	case PTI_P4D:
+		return flags & PTI_F_PUD_MASK;
+	case PTI_PUD:
+		return flags & PTI_F_PMD_MASK;
+	default:
+		return false;
+	}
+}
+
+static __always_inline bool __pti_want_enter(enum pti_level level,
+					     unsigned int flags)
+{
+	switch (level) {
+	case PTI_P4D:
+		return flags & PTI_F_P4D_ENTER;
+	case PTI_PUD:
+		return flags & PTI_F_PUD_ENTER;
+	case PTI_PMD:
+		return flags & PTI_F_PMD_ENTER;
+	default:
+		return false;
+	}
+}
+
+static __always_inline bool __pti_want_step(enum pti_level level,
+					    unsigned int flags)
+{
+	switch (level) {
+	case PTI_PGD:
+		return flags & PTI_F_PGD_STEP;
+	case PTI_P4D:
+		return flags & PTI_F_P4D_STEP;
+	case PTI_PUD:
+		return flags & PTI_F_PUD_STEP;
+	case PTI_PMD:
+		return flags & PTI_F_PMD_STEP;
+	default:
+		return false;
+	}
+}
+
+static __always_inline bool __pti_want_post(enum pti_level level,
+					    unsigned int flags)
+{
+	switch (level) {
+	case PTI_PGD:
+		return flags & PTI_F_PGD_POST;
+	case PTI_P4D:
+		return flags & PTI_F_P4D_POST;
+	case PTI_PUD:
+		return flags & PTI_F_PUD_POST;
+	case PTI_PMD:
+		return flags & PTI_F_PMD_POST;
+	default:
+		return false;
+	}
+}
+
+static __always_inline bool __pti_want_exit(enum pti_level level,
+					    unsigned int flags)
+{
+	switch (level) {
+	case PTI_P4D:
+		return flags & PTI_F_P4D_EXIT;
+	case PTI_PUD:
+		return flags & PTI_F_PUD_EXIT;
+	case PTI_PMD:
+		return flags & PTI_F_PMD_EXIT;
+	default:
+		return false;
+	}
+}
+
+/**
+ * pti_next - advance page table iterator to the next subscribed event
+ * @pti:	the page table iterator
+ * @flags:	bitmask of PTI_F_* events to yield (normally a constant)
+ *
+ * Return: the next &enum pti_event, or %PTI_DONE when complete.
+ */
+static __always_inline enum pti_event
+pti_next(struct pt_iterator *pti, unsigned int flags)
+{
+	enum pti_action act = pti->action;
+
+	pti->action = PTI_ACT_DESCEND;
+
+	if (unlikely(pti->event == PTI_DONE)) {
+		if (pti->addr >= pti->end)
+			return PTI_DONE;
+		goto step_entry;
+	}
+
+	if (unlikely(act == PTI_ACT_STOP)) {
+		if (!(flags & PTI_F_EXIT_MASK)) {
+			pti->event = PTI_DONE;
+			return PTI_DONE;
+		}
+		pti->stopping = true;
+		if (pti->event == PTI_ENTER)
+			goto pop_level;
+		goto exit_table;
+	}
+
+	if (unlikely(pti->stopping))
+		goto pop_level;
+
+	switch (pti->event) {
+	case PTI_ENTER:
+		if (act == PTI_ACT_AGAIN) {
+			/* Retry parent entry (e.g. raced PUD split) */
+			pti->level--;
+			pti->addr = pti->table_start;
+			goto step_entry;
+		}
+		if (act == PTI_ACT_SKIP) {
+			pti->level--;
+			pti->next = pti->table_end;
+			goto post_entry;
+		}
+		if (act == PTI_ACT_NEXT_TABLE)
+			goto exit_table;
+		__pti_resolve_ptr(pti);
+		goto step_entry;
+
+	case PTI_STEP:
+		if (act == PTI_ACT_AGAIN)
+			goto step_entry;
+		if (act == PTI_ACT_NEXT_TABLE)
+			goto exit_table;
+		if (act == PTI_ACT_DESCEND &&
+		    __pti_can_descend(pti->level, flags))
+			goto descend_level;
+		goto post_entry;
+
+	case PTI_POST:
+		goto advance_entry;
+
+	case PTI_EXIT:
+		goto pop_level;
+
+	default:
+		return PTI_DONE;
+	}
+
+descend_level:
+	pti->level++;
+	pti->start[pti->level] = pti->addr;
+	pti->bound[pti->level] = pti->next;
+	__pti_reset_child_ptr(pti, pti->level);
+	if (__pti_want_enter(pti->level, flags)) {
+		pti->table_start = pti->addr;
+		pti->table_end = pti->next;
+		pti->event = PTI_ENTER;
+		return PTI_ENTER;
+	}
+	__pti_resolve_ptr(pti);
+
+step_entry:
+	pti->next = __pti_addr_end(pti->level, pti->addr,
+				   pti->bound[pti->level]);
+	if (__pti_want_step(pti->level, flags)) {
+		pti->event = PTI_STEP;
+		return PTI_STEP;
+	}
+	if (__pti_can_descend(pti->level, flags))
+		goto descend_level;
+
+post_entry:
+	if (__pti_want_post(pti->level, flags)) {
+		pti->event = PTI_POST;
+		return PTI_POST;
+	}
+
+advance_entry:
+	__pti_advance_ptr(pti);
+	pti->addr = pti->next;
+	if (pti->addr != pti->bound[pti->level])
+		goto step_entry;
+
+exit_table:
+	if (pti->level > PTI_PGD && __pti_want_exit(pti->level, flags)) {
+		pti->table_start = pti->start[pti->level];
+		pti->table_end = pti->bound[pti->level];
+		pti->event = PTI_EXIT;
+		return PTI_EXIT;
+	}
+
+pop_level:
+	if (pti->level == PTI_PGD) {
+		pti->event = PTI_DONE;
+		return PTI_DONE;
+	}
+	pti->next = pti->bound[pti->level];
+	pti->level--;
+	if (unlikely(pti->stopping))
+		goto exit_table;
+	goto post_entry;
+}
+
+#define for_each_pti(pti, flags)					\
+	for (; pti_next((pti), (flags)) != PTI_DONE; )
 
 #endif /* _LINUX_PAGEWALK_H */

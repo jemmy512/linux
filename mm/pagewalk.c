@@ -93,233 +93,171 @@ static int walk_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
 	return err;
 }
 
-static int walk_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
-			  struct mm_walk *walk)
-{
-	pud_t pudval = pudp_get(pud);
-	pmd_t *pmd;
-	unsigned long next;
-	const struct mm_walk_ops *ops = walk->ops;
-	bool has_handler = ops->pte_entry;
-	bool has_install = ops->install_pte;
-	int err = 0;
-	int depth = real_depth(3);
-
-	/*
-	 * For PTE handling, pte_offset_map_lock() takes care of checking
-	 * whether there actually is a page table. But it also has to be
-	 * very careful about concurrent page table reclaim.
-	 *
-	 * Similarly, we have to be careful here - a PUD entry that points
-	 * to a PMD table cannot go away, so we can just walk it. But if
-	 * it's something else, we need to ensure we didn't race something,
-	 * so need to retry.
-	 *
-	 * A pertinent example of this is a PUD refault after PUD split -
-	 * we will need to split again or risk accessing invalid memory.
-	 */
-	if (!pud_present(pudval) || pud_leaf(pudval)) {
-		walk->action = ACTION_AGAIN;
-		return 0;
-	}
-
-	pmd = pmd_offset(pud, addr);
-	do {
-again:
-		walk->action = ACTION_SUBTREE;
-		next = pmd_addr_end(addr, end);
-		if (pmd_none(*pmd)) {
-			if (has_install)
-				err = __pte_alloc(walk->mm, pmd);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, depth, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
-		}
-
-		/*
-		 * This implies that each ->pmd_entry() handler
-		 * needs to know about pmd_trans_huge() pmds
-		 */
-		if (ops->pmd_entry)
-			err = ops->pmd_entry(pmd, addr, next, walk);
-		if (err)
-			break;
-
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-		if (walk->action == ACTION_CONTINUE)
-			continue;
-
-		if (!has_handler) { /* No handlers for lower page tables. */
-			if (!has_install)
-				continue; /* Nothing to do. */
-			/*
-			 * We are ONLY installing, so avoid unnecessarily
-			 * splitting a present huge page.
-			 */
-			if (pmd_present(*pmd) && pmd_trans_huge(*pmd))
-				continue;
-		}
-
-		if (walk->vma)
-			split_huge_pmd(walk->vma, pmd, addr);
-		else if (pmd_leaf(*pmd) || !pmd_present(*pmd))
-			continue; /* Nothing to do. */
-
-		err = walk_pte_range(pmd, addr, next, walk);
-		if (err)
-			break;
-
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-
-	} while (pmd++, addr = next, addr != end);
-
-	return err;
-}
-
-static int walk_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
-			  struct mm_walk *walk)
-{
-	pud_t *pud;
-	unsigned long next;
-	const struct mm_walk_ops *ops = walk->ops;
-	bool has_handler = ops->pmd_entry || ops->pte_entry;
-	bool has_install = ops->install_pte;
-	int err = 0;
-	int depth = real_depth(2);
-
-	pud = pud_offset(p4d, addr);
-	do {
- again:
-		walk->action = ACTION_SUBTREE;
-		next = pud_addr_end(addr, end);
-		if (pud_none(*pud)) {
-			if (has_install)
-				err = __pmd_alloc(walk->mm, pud, addr);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, depth, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
-		}
-
-		if (ops->pud_entry)
-			err = ops->pud_entry(pud, addr, next, walk);
-		if (err)
-			break;
-
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-		if (walk->action == ACTION_CONTINUE)
-			continue;
-
-		if (!has_handler) { /* No handlers for lower page tables. */
-			if (!has_install)
-				continue; /* Nothing to do. */
-			/*
-			 * We are ONLY installing, so avoid unnecessarily
-			 * splitting a present huge page.
-			 */
-			if (pud_present(*pud) && pud_trans_huge(*pud))
-				continue;
-		}
-
-		if (walk->vma)
-			split_huge_pud(walk->vma, pud, addr);
-		else if (pud_leaf(*pud) || !pud_present(*pud))
-			continue; /* Nothing to do. */
-
-		err = walk_pmd_range(pud, addr, next, walk);
-		if (err)
-			break;
-
-		if (walk->action == ACTION_AGAIN)
-			goto again;
-	} while (pud++, addr = next, addr != end);
-
-	return err;
-}
-
-static int walk_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
-			  struct mm_walk *walk)
-{
-	p4d_t *p4d;
-	unsigned long next;
-	const struct mm_walk_ops *ops = walk->ops;
-	bool has_handler = ops->pud_entry || ops->pmd_entry || ops->pte_entry;
-	bool has_install = ops->install_pte;
-	int err = 0;
-	int depth = real_depth(1);
-
-	p4d = p4d_offset(pgd, addr);
-	do {
-		next = p4d_addr_end(addr, end);
-		if (p4d_none_or_clear_bad(p4d)) {
-			if (has_install)
-				err = __pud_alloc(walk->mm, p4d, addr);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, depth, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
-		}
-		if (ops->p4d_entry) {
-			err = ops->p4d_entry(p4d, addr, next, walk);
-			if (err)
-				break;
-		}
-		if (has_handler || has_install)
-			err = walk_pud_range(p4d, addr, next, walk);
-		if (err)
-			break;
-	} while (p4d++, addr = next, addr != end);
-
-	return err;
-}
+#define MM_WALK_PTI_FLAGS	(PTI_F_STEPS | PTI_F_PMD_ENTER)
 
 static int walk_pgd_range(unsigned long addr, unsigned long end,
 			  struct mm_walk *walk)
 {
-	pgd_t *pgd;
-	unsigned long next;
 	const struct mm_walk_ops *ops = walk->ops;
-	bool has_handler = ops->p4d_entry || ops->pud_entry || ops->pmd_entry ||
-		ops->pte_entry;
+	bool has_p4d_sub = ops->pud_entry || ops->pmd_entry || ops->pte_entry;
+	bool has_pgd_sub = ops->p4d_entry || has_p4d_sub;
+	bool has_pud_sub = ops->pmd_entry || ops->pte_entry;
+	bool has_pmd_sub = ops->pte_entry;
 	bool has_install = ops->install_pte;
+	int depth_p4d = real_depth(1);
+	int depth_pud = real_depth(2);
+	int depth_pmd = real_depth(3);
+	pgd_t *pgd = walk->pgd ? walk->pgd + pgd_index(addr) :
+				 pgd_offset(walk->mm, addr);
+	PT_ITERATOR(pti, pgd, addr, end);
 	int err = 0;
 
-	if (walk->pgd)
-		pgd = walk->pgd + pgd_index(addr);
-	else
-		pgd = pgd_offset(walk->mm, addr);
-	do {
-		next = pgd_addr_end(addr, end);
-		if (pgd_none_or_clear_bad(pgd)) {
-			if (has_install)
-				err = __p4d_alloc(walk->mm, pgd, addr);
-			else if (ops->pte_hole)
-				err = ops->pte_hole(addr, next, 0, walk);
-			if (err)
-				break;
-			if (!has_install)
-				continue;
+	for_each_pti(&pti, MM_WALK_PTI_FLAGS) {
+		if (pti.event == PTI_ENTER) {
+			pud_t pudval = pudp_get(pti.pud);
+
+			/*
+			 * A PUD entry pointing to a PMD table cannot go away,
+			 * so we can just walk it. If it raced (e.g. PUD
+			 * refault after PUD split), retry the PUD entry.
+			 */
+			if (!pud_present(pudval) || pud_leaf(pudval))
+				pti_again(&pti);
+			continue;
 		}
-		if (ops->pgd_entry) {
-			err = ops->pgd_entry(pgd, addr, next, walk);
-			if (err)
+
+		switch (pti.level) {
+		case PTI_PGD:
+			if (pgd_none_or_clear_bad(pti.pgd)) {
+				if (has_install)
+					err = __p4d_alloc(walk->mm, pti.pgd,
+							  pti.addr);
+				else if (ops->pte_hole)
+					err = ops->pte_hole(pti.addr, pti.next,
+							    0, walk);
+				if (err || !has_install) {
+					pti_skip(&pti);
+					break;
+				}
+			}
+			if (ops->pgd_entry) {
+				err = ops->pgd_entry(pti.pgd, pti.addr,
+						     pti.next, walk);
+				if (err)
+					break;
+			}
+			if (!has_pgd_sub && !has_install)
+				pti_skip(&pti);
+			break;
+
+		case PTI_P4D:
+			if (p4d_none_or_clear_bad(pti.p4d)) {
+				if (has_install)
+					err = __pud_alloc(walk->mm, pti.p4d,
+							  pti.addr);
+				else if (ops->pte_hole)
+					err = ops->pte_hole(pti.addr, pti.next,
+							    depth_p4d, walk);
+				if (err || !has_install) {
+					pti_skip(&pti);
+					break;
+				}
+			}
+			if (ops->p4d_entry) {
+				err = ops->p4d_entry(pti.p4d, pti.addr,
+						     pti.next, walk);
+				if (err)
+					break;
+			}
+			if (!has_p4d_sub && !has_install)
+				pti_skip(&pti);
+			break;
+
+		case PTI_PUD:
+			walk->action = ACTION_SUBTREE;
+			if (pud_none(*pti.pud)) {
+				if (has_install)
+					err = __pmd_alloc(walk->mm, pti.pud,
+							  pti.addr);
+				else if (ops->pte_hole)
+					err = ops->pte_hole(pti.addr, pti.next,
+							    depth_pud, walk);
+				if (err || !has_install) {
+					pti_skip(&pti);
+					break;
+				}
+			}
+			if (ops->pud_entry) {
+				err = ops->pud_entry(pti.pud, pti.addr,
+						     pti.next, walk);
+				if (err)
+					break;
+			}
+			if (walk->action == ACTION_AGAIN) {
+				pti_again(&pti);
 				break;
+			}
+			if (walk->action == ACTION_CONTINUE) {
+				pti_skip(&pti);
+				break;
+			}
+			if (!has_pud_sub &&
+			    (!has_install ||
+			     (pud_present(*pti.pud) &&
+			      pud_trans_huge(*pti.pud)))) {
+				pti_skip(&pti);
+				break;
+			}
+			if (walk->vma)
+				split_huge_pud(walk->vma, pti.pud, pti.addr);
+			else if (pud_leaf(*pti.pud) || !pud_present(*pti.pud))
+				pti_skip(&pti);
+			break;
+
+		case PTI_PMD:
+			walk->action = ACTION_SUBTREE;
+			if (pmd_none(*pti.pmd)) {
+				if (has_install)
+					err = __pte_alloc(walk->mm, pti.pmd);
+				else if (ops->pte_hole)
+					err = ops->pte_hole(pti.addr, pti.next,
+							    depth_pmd, walk);
+				if (err || !has_install)
+					break;
+			}
+			if (ops->pmd_entry) {
+				err = ops->pmd_entry(pti.pmd, pti.addr,
+						     pti.next, walk);
+				if (err)
+					break;
+			}
+			if (walk->action == ACTION_AGAIN) {
+				pti_again(&pti);
+				break;
+			}
+			if (walk->action == ACTION_CONTINUE)
+				break;
+			if (!has_pmd_sub &&
+			    (!has_install ||
+			     (pmd_present(*pti.pmd) &&
+			      pmd_trans_huge(*pti.pmd))))
+				break;
+			if (walk->vma)
+				split_huge_pmd(walk->vma, pti.pmd, pti.addr);
+			else if (pmd_leaf(*pti.pmd) || !pmd_present(*pti.pmd))
+				break;
+
+			err = walk_pte_range(pti.pmd, pti.addr, pti.next, walk);
+			if (!err && walk->action == ACTION_AGAIN)
+				pti_again(&pti);
+			break;
+
+		default:
+			break;
 		}
-		if (has_handler || has_install)
-			err = walk_p4d_range(pgd, addr, next, walk);
 		if (err)
 			break;
-	} while (pgd++, addr = next, addr != end);
+	}
 
 	return err;
 }
